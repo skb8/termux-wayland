@@ -10,17 +10,17 @@ permissions:
 
 jobs:
   compositor:
-    name: Wayland integration test
+    name: Wayland and X11 integration tests
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Install Wayland and XKB development packages
+      - name: Install build and test packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwayland-dev wayland-protocols libxkbcommon-dev xkb-data
+          sudo apt-get install -y libwayland-dev wayland-protocols libxkbcommon-dev xkb-data xwayland x11-utils x11-xserver-utils
       - name: Build and test the compositor
-        run: make test
+        run: make test test-x11
 
   apk:
     name: Android debug APK

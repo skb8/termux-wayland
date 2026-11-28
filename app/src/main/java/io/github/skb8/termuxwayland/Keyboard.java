@@ -15,6 +15,13 @@ final class Keyboard {
     static final int RIGHT = 106;
     static final int DOWN = 108;
 
+    static final int MINUS = 12;
+    static final int SLASH = 53;
+    static final int HOME = 102;
+    static final int END = 107;
+    static final int PAGE_UP = 104;
+    static final int PAGE_DOWN = 109;
+
     private static final int[] LETTERS = {
         30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50,
         49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44
@@ -64,14 +71,14 @@ final class Keyboard {
             case KeyEvent.KEYCODE_DPAD_LEFT -> LEFT;
             case KeyEvent.KEYCODE_DPAD_RIGHT -> RIGHT;
             case KeyEvent.KEYCODE_DPAD_DOWN -> DOWN;
-            case KeyEvent.KEYCODE_MOVE_HOME -> 102;
-            case KeyEvent.KEYCODE_MOVE_END -> 107;
-            case KeyEvent.KEYCODE_PAGE_UP -> 104;
-            case KeyEvent.KEYCODE_PAGE_DOWN -> 109;
+            case KeyEvent.KEYCODE_MOVE_HOME -> HOME;
+            case KeyEvent.KEYCODE_MOVE_END -> END;
+            case KeyEvent.KEYCODE_PAGE_UP -> PAGE_UP;
+            case KeyEvent.KEYCODE_PAGE_DOWN -> PAGE_DOWN;
             case KeyEvent.KEYCODE_F11 -> 87;
             case KeyEvent.KEYCODE_F12 -> 88;
             case KeyEvent.KEYCODE_GRAVE -> 41;
-            case KeyEvent.KEYCODE_MINUS -> 12;
+            case KeyEvent.KEYCODE_MINUS -> MINUS;
             case KeyEvent.KEYCODE_EQUALS -> 13;
             case KeyEvent.KEYCODE_LEFT_BRACKET -> 26;
             case KeyEvent.KEYCODE_RIGHT_BRACKET -> 27;
@@ -80,7 +87,7 @@ final class Keyboard {
             case KeyEvent.KEYCODE_APOSTROPHE -> 40;
             case KeyEvent.KEYCODE_COMMA -> 51;
             case KeyEvent.KEYCODE_PERIOD -> 52;
-            case KeyEvent.KEYCODE_SLASH -> 53;
+            case KeyEvent.KEYCODE_SLASH -> SLASH;
             default -> 0;
         };
     }

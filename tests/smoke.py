@@ -1,10 +1,10 @@
+import argparse
 import os
 import re
 import select
 import socket
 import struct
 import subprocess
-import sys
 import tempfile
 import time
 from contextlib import contextmanager
@@ -12,8 +12,8 @@ from pathlib import Path
 
 
 @contextmanager
-def process(binary, env):
-    child = subprocess.Popen([binary], stdout=subprocess.PIPE, env=env)
+def process(command, env):
+    child = subprocess.Popen(command, stdout=subprocess.PIPE, env=env)
     try:
         yield child
     finally:
@@ -72,11 +72,10 @@ def send(peer, *events):
     peer.sendall(b"".join(struct.pack("!Iiii", *event) for event in events))
 
 
-def main():
-    server, client = map(str, map(Path.resolve, map(Path, sys.argv[1:])))
+def test_wayland(server, client):
     with tempfile.TemporaryDirectory() as runtime:
         env = dict(os.environ, XDG_RUNTIME_DIR=runtime, XKB_DEFAULT_LAYOUT="us")
-        with process(server, env) as compositor:
+        with process([server], env) as compositor:
             info = lines(compositor, [r"WAYLAND_DISPLAY=.+", r"Connection code: [0-9]+:[0-9a-f]{32}"])
             env["WAYLAND_DISPLAY"] = info[0].split("=")[1]
             port, token = info[1].split()[-1].split(":")
@@ -84,7 +83,7 @@ def main():
             with connect(port, b"z" * 32) as wrong:
                 assert wrong.recv(1) == b"", "Invalid token was accepted"
 
-            with process(client, env) as wayland, connect(port, token) as peer, peer.makefile("rb") as stream:
+            with process([client], env) as wayland, connect(port, token) as peer, peer.makefile("rb") as stream:
                 rendered_frame(stream, 960, 540)
                 lines(wayland, ["keymap", "configure 960 540", "frame done"])
                 send(peer, (1, 480, 320, 0))
@@ -107,5 +106,47 @@ def main():
     print("Wayland frame, resize, input, authentication, and reconnect checks passed")
 
 
+def test_x11(server):
+    with tempfile.TemporaryDirectory() as runtime:
+        env = dict(os.environ, XDG_RUNTIME_DIR=runtime, XKB_DEFAULT_LAYOUT="us")
+        with process([server, ":117"], env) as compositor:
+            info = lines(compositor, [r"Connection code: [0-9]+:[0-9a-f]{32}",
+                                      r"DISPLAY=:117", r"XAUTHORITY=.+"])
+            for line in info:
+                if line.startswith(("DISPLAY=", "XAUTHORITY=")):
+                    name, value = line.split("=", 1)
+                    env[name] = value
+            port, token = next(line.split()[-1].split(":") for line in info if line.startswith("Connection code:"))
+
+            denied = subprocess.run(["xdpyinfo"], env=dict(env, XAUTHORITY=str(Path(runtime, "empty"))),
+                                    capture_output=True, timeout=5)
+            assert denied.returncode != 0, "Xwayland accepted a client without the cookie"
+            subprocess.run(["xdpyinfo"], env=env, stdout=subprocess.DEVNULL, check=True, timeout=5)
+
+            with connect(int(port), token.encode()) as peer, peer.makefile("rb") as stream:
+                subprocess.run(["xsetroot", "-solid", "#1964cd"], env=env, check=True, timeout=5)
+                for _ in range(12):
+                    width, height, pixels = frame(stream)
+                    center = 4 * ((height // 2) * width + width // 2)
+                    if pixels[center:center + 4] == bytes.fromhex("1964cdff"):
+                        break
+                else:
+                    raise AssertionError("Did not receive the X11 root window frame")
+
+        assert not Path(env["XAUTHORITY"]).exists(), "Authority file survived server shutdown"
+
+    print("Xwayland display, X11 authorization, root-window rendering, and cleanup checks passed")
+
+
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--x11", action="store_true")
+    parser.add_argument("server", type=lambda path: str(Path(path).resolve()))
+    parser.add_argument("client", nargs="?", type=lambda path: str(Path(path).resolve()))
+    args = parser.parse_args()
+    if args.x11:
+        test_x11(args.server)
+    elif args.client:
+        test_wayland(args.server, args.client)
+    else:
+        parser.error("a Wayland client is required without --x11")

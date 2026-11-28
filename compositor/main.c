@@ -3,11 +3,13 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <wayland-server-protocol.h>
 
 #include "server.h"
+#include "xwayland.h"
 
 uint32_t monotonic_ms(void) {
     struct timespec now;
@@ -46,7 +48,7 @@ static void bind_output(struct wl_client *client, void *data, uint32_t version, 
 }
 
 void resize_output(struct server *server, int width, int height) {
-    if (width < 160 || height < 120 || width > TW_MAX_WIDTH || height > TW_MAX_HEIGHT ||
+    if (server->fixed_output || width < 160 || height < 120 || width > TW_MAX_WIDTH || height > TW_MAX_HEIGHT ||
         (width == server->width && height == server->height))
         return;
 
@@ -74,16 +76,46 @@ static int stop(int signal_number, void *data) {
     return 0;
 }
 
-int main(void) {
+static bool prepare_runtime_directory(void) {
     const char *runtime = getenv("XDG_RUNTIME_DIR");
+    const char *prefix = getenv("PREFIX");
+    if (!runtime && prefix) {
+        char *path = NULL;
+        if (asprintf(&path, "%s/tmp/termux-wayland", prefix) < 0)
+            return false;
+        bool created = mkdir(path, 0700) == 0 || errno == EEXIST;
+        bool configured = created && setenv("XDG_RUNTIME_DIR", path, 1) == 0;
+        free(path);
+        if (!configured)
+            return false;
+        runtime = getenv("XDG_RUNTIME_DIR");
+    }
     struct stat directory;
-    if (!runtime || runtime[0] != '/' || stat(runtime, &directory) ||
-        !S_ISDIR(directory.st_mode)) {
+    return runtime && runtime[0] == '/' && stat(runtime, &directory) == 0 &&
+           S_ISDIR(directory.st_mode);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--help") == 0) {
+        puts("Usage: termux-wayland [:DISPLAY_NUMBER]\n"
+             "Start the Wayland display and optionally start a rootful Xwayland server.");
+        return EXIT_SUCCESS;
+    }
+
+    const char *requested = argc == 2 && argv[1][0] == ':' ? argv[1] + 1 : "";
+    size_t digits = strspn(requested, "0123456789");
+    unsigned long number = digits > 0 && digits <= 5 ? strtoul(requested, NULL, 10) : 0;
+    if (argc != 1 && (argc != 2 || digits == 0 || digits > 5 ||
+                      requested[digits] || number > 65535)) {
+        fputs("Usage: termux-wayland [:DISPLAY_NUMBER] (number 0–65535)\n", stderr);
+        return EXIT_FAILURE;
+    }
+    if (!prepare_runtime_directory()) {
         fputs("Set XDG_RUNTIME_DIR to an existing private directory. See README.md.\n", stderr);
         return EXIT_FAILURE;
     }
 
-    struct server server = { .width = 960, .height = 540 };
+    struct server server = { .width = 960, .height = 540, .fixed_output = argc == 2 };
     wl_list_init(&server.surfaces);
     wl_list_init(&server.output_resources);
     server.display = wl_display_create();
@@ -95,6 +127,7 @@ int main(void) {
     struct wl_event_source *interrupt = wl_event_loop_add_signal(server.loop, SIGINT, stop, server.display);
     struct wl_event_source *terminate = wl_event_loop_add_signal(server.loop, SIGTERM, stop, server.display);
     const char *socket = wl_display_add_socket_auto(server.display);
+    struct xwayland *xwayland = NULL;
     int status = EXIT_FAILURE;
     if (!interrupt || !terminate || !server.repaint_timer) {
         perror("Could not initialize Wayland timers and signals");
@@ -123,8 +156,15 @@ int main(void) {
         goto finish;
     }
 
+    if (argc == 2) {
+        xwayland = xwayland_start(&server, socket, (unsigned int)number);
+        if (!xwayland)
+            goto finish;
+    }
+
     wl_display_run(server.display);
-    status = EXIT_SUCCESS;
+    if (xwayland_running(xwayland))
+        status = EXIT_SUCCESS;
 
 finish:
     bridge_destroy(server.bridge);
@@ -137,6 +177,7 @@ finish:
         wl_event_source_remove(server.repaint_timer);
     server.repaint_timer = NULL;
     wl_display_destroy_clients(server.display);
+    xwayland_destroy(xwayland);
     seat_destroy(server.seat);
     wl_display_destroy(server.display);
     return status;

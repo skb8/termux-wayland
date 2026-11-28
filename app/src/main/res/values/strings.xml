@@ -10,6 +10,7 @@
     <string name="direct_touch">Touch</string>
     <string name="trackpad">Trackpad</string>
     <string name="keyboard">Keyboard</string>
+    <string name="session_options">Session options</string>
     <string name="fullscreen">Fullscreen</string>
     <string name="exit_fullscreen">Exit fullscreen</string>
     <string name="display">Wayland display</string>

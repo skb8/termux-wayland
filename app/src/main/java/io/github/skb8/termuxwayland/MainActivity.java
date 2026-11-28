@@ -1,12 +1,17 @@
 package io.github.skb8.termuxwayland;
 
 import android.app.Activity;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -16,8 +21,8 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.PopupMenu;
 import android.widget.TextView;
 
 public final class MainActivity extends Activity implements Bridge.Listener {
@@ -30,7 +35,7 @@ public final class MainActivity extends Activity implements Bridge.Listener {
     private DesktopView desktop;
     private Bridge connection;
     private EditText code;
-    private Button connect, mode, fullscreen, ctrl, alt;
+    private Button connect, ctrl, alt;
     private TextView status;
     private View setup, session;
     private boolean trackpad;
@@ -116,85 +121,133 @@ public final class MainActivity extends Activity implements Bridge.Listener {
         var layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
 
-        var controls = toolbar();
-        mode = button(getString(R.string.direct_touch), view -> {
-            trackpad = !trackpad;
-            desktop.setTrackpad(trackpad);
-            mode.setText(trackpad ? R.string.trackpad : R.string.direct_touch);
-            desktop.requestFocus();
-        });
-        fullscreen = button(getString(R.string.fullscreen), view -> setFullscreenMode(!immersive));
-        addButton(controls, mode);
-        addButton(controls, button(getString(R.string.keyboard), view -> {
-            desktop.requestFocus();
-            InputMethodManager keyboard = getSystemService(InputMethodManager.class);
-            if (Build.VERSION.SDK_INT >= 30 && desktop.getRootWindowInsets() != null &&
-                    desktop.getRootWindowInsets().isVisible(WindowInsets.Type.ime())) {
-                keyboard.hideSoftInputFromWindow(desktop.getWindowToken(), 0);
-            } else {
-                keyboard.showSoftInput(desktop, InputMethodManager.SHOW_IMPLICIT);
-            }
-        }));
-        addButton(controls, fullscreen);
-        addButton(controls, button(getString(R.string.disconnect), view -> closeConnection(0)));
-        layout.addView(scroller(controls));
-
         desktop = new DesktopView(this);
         layout.addView(desktop, new LinearLayout.LayoutParams(-1, 0, 1));
 
-        var keys = toolbar();
-        addButton(keys, extraKey("Esc", Keyboard.ESCAPE));
-        addButton(keys, extraKey("Tab", Keyboard.TAB));
-        ctrl = modifier("Ctrl", Keyboard.CTRL);
-        alt = modifier("Alt", Keyboard.ALT);
-        addButton(keys, ctrl);
-        addButton(keys, alt);
-        addButton(keys, extraKey("←", Keyboard.LEFT));
-        addButton(keys, extraKey("↑", Keyboard.UP));
-        addButton(keys, extraKey("↓", Keyboard.DOWN));
-        addButton(keys, extraKey("→", Keyboard.RIGHT));
-        layout.addView(scroller(keys));
+        var keyBar = new LinearLayout(this);
+        keyBar.setOrientation(LinearLayout.VERTICAL);
+        keyBar.setBackgroundColor(PANEL);
+        var divider = new View(this);
+        divider.setBackgroundColor(0xff405154);
+        keyBar.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
+
+        var top = keyRow(keyBar);
+        addKey(top, extraKey("ESC", Keyboard.ESCAPE));
+        addKey(top, extraKey("/", Keyboard.SLASH));
+        addKey(top, extraKey("-", Keyboard.MINUS));
+        addKey(top, extraKey("HOME", Keyboard.HOME));
+        addKey(top, extraKey("↑", Keyboard.UP));
+        addKey(top, extraKey("END", Keyboard.END));
+        addKey(top, extraKey("PGUP", Keyboard.PAGE_UP));
+        var keyboard = keyButton("⌨", view -> toggleKeyboard());
+        keyboard.setContentDescription(getString(R.string.keyboard));
+        addKey(top, keyboard);
+
+        var bottom = keyRow(keyBar);
+        addKey(bottom, extraKey("TAB", Keyboard.TAB));
+        ctrl = modifier("CTRL", Keyboard.CTRL);
+        alt = modifier("ALT", Keyboard.ALT);
+        addKey(bottom, ctrl);
+        addKey(bottom, alt);
+        addKey(bottom, extraKey("←", Keyboard.LEFT));
+        addKey(bottom, extraKey("↓", Keyboard.DOWN));
+        addKey(bottom, extraKey("→", Keyboard.RIGHT));
+        addKey(bottom, extraKey("PGDN", Keyboard.PAGE_DOWN));
+        var options = keyButton("⋮", this::showSessionOptions);
+        options.setContentDescription(getString(R.string.session_options));
+        addKey(bottom, options);
+
+        layout.addView(keyBar);
         return layout;
     }
 
-    private LinearLayout toolbar() {
-        var bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(6), dp(4), dp(6), dp(4));
-        bar.setBackgroundColor(BACKGROUND);
-        return bar;
+    private LinearLayout keyRow(LinearLayout bar) {
+        var row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        bar.addView(row, new LinearLayout.LayoutParams(-1, dp(32)));
+        return row;
     }
 
-    private View scroller(LinearLayout bar) {
-        var scroll = new HorizontalScrollView(this);
-        scroll.setHorizontalScrollBarEnabled(false);
-        scroll.setFillViewport(true);
-        scroll.addView(bar);
-        return scroll;
-    }
-
-    private void addButton(LinearLayout row, Button button) {
-        var params = new LinearLayout.LayoutParams(-2, dp(48));
-        params.setMargins(dp(3), 0, dp(3), 0);
-        row.addView(button, params);
+    private void addKey(LinearLayout row, Button key) {
+        row.addView(key, new LinearLayout.LayoutParams(0, -1, 1));
     }
 
     private Button extraKey(String name, int key) {
-        return button(name, view -> {
+        return keyButton(name, view -> {
             desktop.tapKey(key);
             desktop.requestFocus();
         });
     }
 
     private Button modifier(String name, int key) {
-        return button(name, view -> {
+        return keyButton(name, view -> {
             boolean selected = !view.isSelected();
             view.setSelected(selected);
-            ((Button) view).setTextColor(selected ? ACCENT : FOREGROUND);
             desktop.sendKey(key, selected);
             desktop.requestFocus();
         });
+    }
+
+    private Button keyButton(String name, View.OnClickListener click) {
+        var key = new Button(this);
+        key.setText(name);
+        key.setAllCaps(false);
+        key.setSingleLine(true);
+        key.setLetterSpacing(0);
+        key.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        key.setAutoSizeTextTypeUniformWithConfiguration(8, 12, 1, TypedValue.COMPLEX_UNIT_SP);
+        key.setMinWidth(0);
+        key.setMinimumWidth(0);
+        key.setMinHeight(0);
+        key.setMinimumHeight(0);
+        key.setPadding(0, 0, 0, 0);
+
+        int[] selected = {android.R.attr.state_selected};
+        key.setTextColor(new ColorStateList(new int[][] {selected, new int[0]},
+                                            new int[] {ACCENT, FOREGROUND}));
+        var background = new StateListDrawable();
+        background.addState(selected, new ColorDrawable(0xff314b47));
+        background.addState(new int[0], new ColorDrawable(Color.TRANSPARENT));
+        key.setBackground(new RippleDrawable(ColorStateList.valueOf(0x44a4ebcb), background,
+                                             new ColorDrawable(Color.WHITE)));
+        key.setBackgroundTintList(null);
+        key.setOnClickListener(click);
+        return key;
+    }
+
+    @SuppressWarnings("deprecation")
+    private void toggleKeyboard() {
+        desktop.requestFocus();
+        var keyboard = getSystemService(InputMethodManager.class);
+        if (Build.VERSION.SDK_INT < 30) {
+            keyboard.toggleSoftInputFromWindow(desktop.getWindowToken(), InputMethodManager.SHOW_IMPLICIT, 0);
+        } else if (desktop.getRootWindowInsets() != null &&
+                   desktop.getRootWindowInsets().isVisible(WindowInsets.Type.ime())) {
+            keyboard.hideSoftInputFromWindow(desktop.getWindowToken(), 0);
+        } else {
+            keyboard.showSoftInput(desktop, InputMethodManager.SHOW_IMPLICIT);
+        }
+    }
+
+    private void showSessionOptions(View anchor) {
+        var menu = new PopupMenu(this, anchor);
+        var inputMode = menu.getMenu().add(trackpad ? R.string.direct_touch : R.string.trackpad);
+        inputMode.setOnMenuItemClickListener(item -> {
+            trackpad = !trackpad;
+            desktop.setTrackpad(trackpad);
+            desktop.requestFocus();
+            return true;
+        });
+        var fullscreen = menu.getMenu().add(immersive ? R.string.exit_fullscreen : R.string.fullscreen);
+        fullscreen.setOnMenuItemClickListener(item -> {
+            setFullscreenMode(!immersive);
+            return true;
+        });
+        menu.getMenu().add(R.string.disconnect).setOnMenuItemClickListener(item -> {
+            closeConnection(0);
+            return true;
+        });
+        menu.show();
     }
 
     private Button button(String name, View.OnClickListener click) {
@@ -299,16 +352,13 @@ public final class MainActivity extends Activity implements Bridge.Listener {
     }
 
     private void resetModifiers() {
-        for (Button button : new Button[] { ctrl, alt }) {
-            button.setSelected(false);
-            button.setTextColor(FOREGROUND);
-        }
+        ctrl.setSelected(false);
+        alt.setSelected(false);
     }
 
     @SuppressWarnings("deprecation")
     private void setFullscreenMode(boolean enabled) {
         immersive = enabled;
-        fullscreen.setText(enabled ? R.string.exit_fullscreen : R.string.fullscreen);
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController controller = getWindow().getInsetsController();
             if (controller != null) {
