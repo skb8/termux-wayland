@@ -46,6 +46,11 @@ public final class MainActivity extends Activity implements Bridge.Listener {
     private AlertDialog pairingDialog;
     private SessionReceiver.Offer lastOffer, activeOffer;
     private boolean started;
+    private final Runnable requestAnnouncement = () -> {
+        if (started && connection == null && pairingDialog == null) {
+            SessionReceiver.requestAnnouncement();
+        }
+    };
     private final SharedPreferences.OnSharedPreferenceChangeListener offerListener = (preferences, key) -> {
         if (SessionReceiver.OFFER.equals(key)) {
             connectPendingSession();
@@ -329,11 +334,14 @@ public final class MainActivity extends Activity implements Bridge.Listener {
         }
         pairingPreferences.registerOnSharedPreferenceChangeListener(offerListener);
         connectPendingSession();
+        requestAnnouncement.run();
+        setup.postDelayed(requestAnnouncement, 1400);
     }
 
     @Override
     protected void onStop() {
         started = false;
+        setup.removeCallbacks(requestAnnouncement);
         pairingPreferences.unregisterOnSharedPreferenceChangeListener(offerListener);
         if (pairingDialog != null) {
             pairingDialog.dismiss();
@@ -429,8 +437,12 @@ public final class MainActivity extends Activity implements Bridge.Listener {
     @Override
     public void onFailure(Bridge source) {
         if (source == connection) {
+            boolean automatic = activeOffer != null;
             closeConnection(R.string.connection_failed);
             connectPendingSession();
+            if (automatic) {
+                requestAnnouncement.run();
+            }
         }
     }
 

@@ -4,6 +4,8 @@
 #include <stdint.h>
 
 #define TW_TOKEN_SIZE 32
+#define TW_DISCOVERY_PORT 24651
+#define TW_DISCOVERY_REQUEST "TW1?"
 #define TW_FRAME 1
 #define TW_MAX_WIDTH 1280
 #define TW_MAX_HEIGHT 960

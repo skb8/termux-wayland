@@ -2,18 +2,37 @@
 #include "server.h"
 
 #ifdef __ANDROID__
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #define SESSION_RECEIVER "io.github.skb8.termuxwayland/.SessionReceiver"
 #define SESSION_ACTION "io.github.skb8.termuxwayland.SESSION_AVAILABLE"
+
+struct android_discovery {
+    struct wl_event_source *source;
+    int socket;
+};
+
+static int announcement_requested(int fd, uint32_t mask, void *data) {
+    if (!(mask & WL_EVENT_READABLE))
+        return 0;
+
+    char request[sizeof(TW_DISCOVERY_REQUEST)];
+    ssize_t length = recv(fd, request, sizeof(request), 0);
+    if (length == sizeof(TW_DISCOVERY_REQUEST) - 1 &&
+        memcmp(request, TW_DISCOVERY_REQUEST, (size_t)length) == 0)
+        bridge_announce_session(data);
+    return 0;
+}
 
 static bool write_pairing_key(const char *path) {
     char key[TW_TOKEN_SIZE + 1];
@@ -59,6 +78,55 @@ static bool read_pairing_key(char key[TW_TOKEN_SIZE + 1]) {
 }
 #endif
 
+struct android_discovery *android_watch_sessions(struct wl_event_loop *loop, struct bridge *bridge) {
+#ifdef __ANDROID__
+    int listener = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (listener < 0)
+        return NULL;
+
+    struct sockaddr_in address = {
+        .sin_family = AF_INET,
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+        .sin_port = htons(TW_DISCOVERY_PORT),
+    };
+    if (bind(listener, (struct sockaddr *)&address, sizeof(address)) < 0) {
+        close(listener);
+        return NULL;
+    }
+
+    struct android_discovery *discovery = calloc(1, sizeof(*discovery));
+    if (!discovery) {
+        close(listener);
+        return NULL;
+    }
+    discovery->socket = listener;
+    discovery->source = wl_event_loop_add_fd(loop, listener, WL_EVENT_READABLE,
+                                             announcement_requested, bridge);
+    if (!discovery->source) {
+        android_stop_watching(discovery);
+        return NULL;
+    }
+    return discovery;
+#else
+    (void)loop;
+    (void)bridge;
+    return NULL;
+#endif
+}
+
+void android_stop_watching(struct android_discovery *discovery) {
+#ifdef __ANDROID__
+    if (!discovery)
+        return;
+    if (discovery->source)
+        wl_event_source_remove(discovery->source);
+    close(discovery->socket);
+    free(discovery);
+#else
+    (void)discovery;
+#endif
+}
+
 void android_announce_session(const char *endpoint, const char *proof) {
 #ifdef __ANDROID__
     char pairing[TW_TOKEN_SIZE + 1];
@@ -100,6 +168,7 @@ void android_announce_session(const char *endpoint, const char *proof) {
               "-n", SESSION_RECEIVER, "-a", SESSION_ACTION,
               "--es", "endpoint", endpoint, "--es", "pairing", pairing,
               "--es", "proof", proof, (char *)NULL);
+        perror("Could not run Termux am");
         _exit(EXIT_FAILURE);
     }
 
@@ -109,7 +178,7 @@ void android_announce_session(const char *endpoint, const char *proof) {
         do {
             waited = waitpid(child, &status, 0);
         } while (waited < 0 && errno == EINTR);
-        if (waited > 0 && (!WIFEXITED(status) || WEXITSTATUS(status) != EXIT_SUCCESS))
+        if (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != EXIT_SUCCESS)
             fputs("Could not announce the session to Android. Use the connection code.\n", stderr);
     } else {
         fputs("Could not announce the session to Android. Use the connection code.\n", stderr);

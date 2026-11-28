@@ -16,12 +16,15 @@ struct bridge {
     struct wl_event_source *listener_event;
     struct wl_event_source *peer_event;
     struct wl_event_source *auth_timer;
+    struct android_discovery *discovery;
     int listener;
     unsigned int port;
     int peer;
     char token[TW_TOKEN_SIZE + 1];
     char server_proof[TW_TOKEN_SIZE + 1];
     bool authenticated;
+    bool announced;
+    uint32_t last_announcement;
     bool send_server_proof;
     unsigned char received[TW_TOKEN_SIZE + 1];
     size_t received_size;
@@ -204,6 +207,7 @@ struct bridge *bridge_create(struct server *server) {
         goto failure;
 
     bridge->port = ntohs(address.sin_port);
+    bridge->discovery = android_watch_sessions(server->loop, bridge);
     printf("Connection code: %u:%s\n", bridge->port, bridge->token);
     fflush(stdout);
     return bridge;
@@ -214,6 +218,12 @@ failure:
 }
 
 void bridge_announce_session(struct bridge *bridge) {
+    uint32_t now = monotonic_ms();
+    if (bridge->authenticated || (bridge->announced && now - bridge->last_announcement < 1000))
+        return;
+
+    bridge->announced = true;
+    bridge->last_announcement = now;
     char endpoint[6 + TW_TOKEN_SIZE + 1];
     snprintf(endpoint, sizeof(endpoint), "%u:%s", bridge->port, bridge->token);
     android_announce_session(endpoint, bridge->server_proof);
@@ -223,6 +233,7 @@ void bridge_destroy(struct bridge *bridge) {
     if (!bridge)
         return;
 
+    android_stop_watching(bridge->discovery);
     disconnect(bridge);
     if (bridge->auth_timer)
         wl_event_source_remove(bridge->auth_timer);
