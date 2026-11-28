@@ -8,10 +8,14 @@
 #define TW_DISCOVERY_REQUEST "TW1?"
 #define TW_FRAME 1
 #define TW_CURSOR 2
+#define TW_OUTPUT_LIMITS 3
 #define TW_CURSOR_MAX_SIZE 256
 #define TW_CURSOR_KEEP_IMAGE UINT32_MAX
-#define TW_MAX_WIDTH 1280
-#define TW_MAX_HEIGHT 960
+#define TW_LEGACY_WIDTH 1280
+#define TW_LEGACY_HEIGHT 960
+#define TW_MAX_WIDTH 4096
+#define TW_MAX_HEIGHT 4096
+#define TW_MAX_PIXELS (3840 * 2160)
 #define TW_COORD_MAX 65535
 
 enum tw_input {
@@ -26,7 +30,8 @@ enum tw_input {
     TW_KEY,
     TW_RESET_INPUT,
     TW_TEXT_KEY,
-    TW_ENABLE_CURSOR
+    TW_ENABLE_CURSOR,
+    TW_GET_OUTPUT_LIMITS
 };
 
 struct tw_message {

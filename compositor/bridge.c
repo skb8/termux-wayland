@@ -31,9 +31,12 @@ struct bridge {
     bool cursor_pending;
     bool cursor_image_pending;
     bool last_was_cursor;
+    bool native_output;
+    bool output_limits_pending;
     unsigned char received[TW_TOKEN_SIZE + 1];
     size_t received_size;
     unsigned char *frame;
+    size_t frame_capacity;
     size_t frame_size;
     size_t frame_offset;
     bool frame_pending;
@@ -58,6 +61,7 @@ static void disconnect(struct bridge *bridge) {
     bridge->authenticated = false;
     bridge->send_server_proof = false;
     bridge->cursor_enabled = false;
+    bridge->native_output = bridge->output_limits_pending = false;
     bridge->cursor_pending = bridge->cursor_image_pending = bridge->last_was_cursor = false;
     bridge->frame_size = 0;
     bridge->frame_offset = 0;
@@ -91,9 +95,16 @@ static void dispatch_input(struct bridge *bridge) {
     int a = (int32_t)ntohl(message.a);
     int b = (int32_t)ntohl(message.b);
     int c = (int32_t)ntohl(message.c);
-    if (type == TW_RESIZE)
-        resize_output(bridge->server, a, b);
-    else if (type == TW_ENABLE_CURSOR && !bridge->cursor_enabled) {
+    if (type == TW_RESIZE) {
+        if (bridge->native_output || (a <= TW_LEGACY_WIDTH && b <= TW_LEGACY_HEIGHT))
+            resize_output(bridge->server, a, b);
+    } else if (type == TW_GET_OUTPUT_LIMITS && !bridge->native_output) {
+        bridge->native_output = true;
+        bridge->output_limits_pending = true;
+        bridge->frame_pending |= bridge->server->width > TW_LEGACY_WIDTH ||
+                                 bridge->server->height > TW_LEGACY_HEIGHT;
+        prepare_output(bridge);
+    } else if (type == TW_ENABLE_CURSOR && !bridge->cursor_enabled) {
         bridge->cursor_enabled = true;
         bridge_cursor_changed(bridge, true);
     } else
@@ -201,7 +212,8 @@ struct bridge *bridge_create(struct server *server) {
     bridge->server = server;
     bridge->peer = -1;
     bridge->listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    bridge->frame = malloc(TW_TOKEN_SIZE + 3 * sizeof(uint32_t) + TW_MAX_WIDTH * TW_MAX_HEIGHT * 4);
+    bridge->frame_capacity = TW_TOKEN_SIZE + 3 * sizeof(uint32_t) + TW_LEGACY_WIDTH * TW_LEGACY_HEIGHT * 4;
+    bridge->frame = malloc(bridge->frame_capacity);
     struct sockaddr_in address = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     socklen_t size = sizeof(address);
     if (bridge->listener < 0 || !bridge->frame || !generate_token(bridge->token) ||
@@ -274,14 +286,21 @@ static uint32_t sample(const struct surface *surface, int x, int y) {
     return surface->pixels[(size_t)sy * surface->width + sx];
 }
 
-static void paint_pixels(struct server *server, unsigned char *pixels) {
+static void paint_pixels(struct server *server, unsigned char *pixels, int frame_width, int frame_height) {
     struct surface *surface = server->active;
     int left = 0, top = 0, width = 0, height = 0;
     if (surface)
         surface_bounds(surface, &left, &top, &width, &height);
 
-    for (int y = 0; y < server->height; ++y) {
-        for (int x = 0; x < server->width; ++x) {
+    // A legacy APK can reconnect to a session left at a larger resolution.
+    int columns[TW_MAX_WIDTH];
+    for (int column = 0; column < frame_width; ++column)
+        columns[column] = column * server->width / frame_width;
+
+    for (int row = 0; row < frame_height; ++row) {
+        int y = row * server->height / frame_height;
+        for (int column = 0; column < frame_width; ++column) {
+            int x = columns[column];
             uint32_t color = 0x10171a;
             if (x >= left && x < left + width && y >= top && y < top + height)
                 color = sample(surface, (x - left) * surface->scale, (y - top) * surface->scale);
@@ -377,24 +396,64 @@ static void prepare_cursor(struct bridge *bridge) {
     bridge->cursor_pending = bridge->cursor_image_pending = false;
 }
 
+static void get_frame_size(struct bridge *bridge, int *width, int *height) {
+    *width = bridge->server->width;
+    *height = bridge->server->height;
+    if (bridge->native_output || (*width <= TW_LEGACY_WIDTH && *height <= TW_LEGACY_HEIGHT))
+        return;
+
+    double width_limit = (double)TW_LEGACY_WIDTH / *width;
+    double height_limit = (double)TW_LEGACY_HEIGHT / *height;
+    double scale = width_limit < height_limit ? width_limit : height_limit;
+    *width = (int)(*width * scale + 0.5);
+    *height = (int)(*height * scale + 0.5);
+    if (*width < 160)
+        *width = 160;
+    if (*height < 120)
+        *height = 120;
+}
+
 static void prepare_frame(struct bridge *bridge) {
-    struct server *server = bridge->server;
-    uint32_t header[] = { htonl(TW_FRAME), htonl((uint32_t)server->width), htonl((uint32_t)server->height) };
+    int width, height;
+    get_frame_size(bridge, &width, &height);
+    uint32_t header[] = { htonl(TW_FRAME), htonl((uint32_t)width), htonl((uint32_t)height) };
     size_t proof_size = bridge->send_server_proof ? TW_TOKEN_SIZE : 0;
+    size_t size = proof_size + sizeof(header) + (size_t)width * height * 4;
+    if (size > bridge->frame_capacity) {
+        unsigned char *frame = realloc(bridge->frame, size);
+        if (!frame) {
+            fputs("Could not allocate the Android display frame.\n", stderr);
+            disconnect(bridge);
+            return;
+        }
+        bridge->frame = frame;
+        bridge->frame_capacity = size;
+    }
+
     if (proof_size)
         memcpy(bridge->frame, bridge->server_proof, proof_size);
     bridge->send_server_proof = false;
     memcpy(bridge->frame + proof_size, header, sizeof(header));
-    paint_pixels(server, bridge->frame + proof_size + sizeof(header));
-    bridge->frame_size = proof_size + sizeof(header) + (size_t)server->width * server->height * 4;
+    paint_pixels(bridge->server, bridge->frame + proof_size + sizeof(header), width, height);
+    bridge->frame_size = size;
     bridge->frame_pending = false;
+}
+
+static void prepare_output_limits(struct bridge *bridge) {
+    uint32_t packet[] = { htonl(TW_OUTPUT_LIMITS), htonl(TW_MAX_WIDTH),
+                            htonl(TW_MAX_HEIGHT), htonl(TW_MAX_PIXELS) };
+    memcpy(bridge->frame, packet, sizeof(packet));
+    bridge->frame_size = sizeof(packet);
+    bridge->output_limits_pending = false;
 }
 
 static void prepare_output(struct bridge *bridge) {
     if (!bridge->authenticated || bridge->frame_size)
         return;
 
-    if (bridge->cursor_pending && (!bridge->last_was_cursor || !bridge->frame_pending)) {
+    if (bridge->output_limits_pending) {
+        prepare_output_limits(bridge);
+    } else if (bridge->cursor_pending && (!bridge->last_was_cursor || !bridge->frame_pending)) {
         prepare_cursor(bridge);
         bridge->last_was_cursor = true;
     } else if (bridge->frame_pending) {

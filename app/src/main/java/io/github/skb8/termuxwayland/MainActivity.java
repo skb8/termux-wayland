@@ -521,6 +521,13 @@ public final class MainActivity extends Activity implements Bridge.Listener {
     }
 
     @Override
+    public void onOutputLimits(Bridge source, Bridge.OutputLimits limits) {
+        if (source == connection) {
+            desktop.setOutputLimits(limits);
+        }
+    }
+
+    @Override
     public void onFailure(Bridge source) {
         if (source == connection) {
             boolean automatic = activeOffer != null;

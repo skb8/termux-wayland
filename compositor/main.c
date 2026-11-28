@@ -49,6 +49,7 @@ static void bind_output(struct wl_client *client, void *data, uint32_t version, 
 
 void resize_output(struct server *server, int width, int height) {
     if (width < 160 || height < 120 || width > TW_MAX_WIDTH || height > TW_MAX_HEIGHT ||
+        width * height > TW_MAX_PIXELS ||
         (width == server->width && height == server->height))
         return;
 

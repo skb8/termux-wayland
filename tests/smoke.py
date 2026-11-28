@@ -57,6 +57,8 @@ def packet(stream):
         width, height, hot_x, hot_y = struct.unpack("!IIii", stream.read(16))
         pixels = b"" if width == 0xFFFFFFFF else stream.read(width * height * 4)
         return kind, (a, b, width, height, hot_x, hot_y, pixels)
+    if kind == 3:
+        return kind, (a, b, struct.unpack("!I", stream.read(4))[0])
     assert kind == 1, kind
     pixels = stream.read(a * b * 4)
     assert len(pixels) == a * b * 4
@@ -87,6 +89,14 @@ def rendered_frame(stream, width, height):
         if (w, h) == (width, height) and pixels[:4] == blue and pixels[-4:] == orange:
             return
     raise AssertionError(f"Did not receive the Wayland client frame at {width}×{height}")
+
+
+def output_limits(stream):
+    for _ in range(12):
+        kind, payload = packet(stream)
+        if kind == 3:
+            return payload
+    raise AssertionError("Did not receive output limits")
 
 
 def send(peer, *events):
@@ -151,13 +161,18 @@ def test_wayland(server, client):
                                     "touch down 2", "touch down 8", "touch move 2", "touch up 2",
                                     "key 30 1", "key 30 0", "key 42 1", "key 48 1",
                                     "key 48 0", "key 42 0", "touch cancel"])
+                    send(peer, (13, 0, 0, 0))
+                    assert output_limits(stream) == (4096, 4096, 3840 * 2160)
+                    send(peer, (1, 1080, 2304, 0))
+                    rendered_frame(stream, 1080, 2304)
+
                     send(peer, (9, 29, 1, 0))
                     lines(wayland, ["key 29 1"])
                     peer.shutdown(socket.SHUT_RDWR)
                     lines(wayland, ["key 29 0"])
                     with connect(port, token, automatic=True) as resumed, resumed.makefile("rb") as stream:
                         assert stream.read(32) == proof, "Server proof changed within the same session"
-                        rendered_frame(stream, 480, 320)
+                        rendered_frame(stream, 450, 960)
 
     print("Wayland frame, resize, cursor, input, mutual authentication, and reconnect checks passed")
 
@@ -199,7 +214,9 @@ def test_x11(server):
                 subprocess.run(["xsetroot", "-solid", "#1964cd"], env=env, check=True, timeout=5)
                 x11_frame(stream, 960, 540)
 
-                for width, height in [(440, 920), (1200, 480)]:
+                send(peer, (13, 0, 0, 0))
+                assert output_limits(stream) == (4096, 4096, 3840 * 2160)
+                for width, height in [(440, 920), (1200, 480), (1080, 2304), (2400, 1080)]:
                     send(peer, (1, width, height, 0))
                     x11_frame(stream, width, height)
                     dimensions = subprocess.check_output(["xdpyinfo"], env=env, text=True, timeout=5)
@@ -207,7 +224,7 @@ def test_x11(server):
 
         assert not pathname.exists(), "X11 socket survived server shutdown"
 
-    print("Xwayland DISPLAY-only connection, socket isolation, rotation, and cleanup checks passed")
+    print("Xwayland DISPLAY-only connection, native portrait and landscape modes, and cleanup checks passed")
 
 
 if __name__ == "__main__":

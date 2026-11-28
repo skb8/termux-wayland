@@ -28,15 +28,21 @@ final class Bridge implements AutoCloseable {
     static final int RESET_INPUT = 10;
     static final int TEXT_KEY = 11;
     private static final int ENABLE_CURSOR = 12;
+    private static final int GET_OUTPUT_LIMITS = 13;
 
     private static final int FRAME_PACKET = 1;
     private static final int CURSOR_PACKET = 2;
+    private static final int OUTPUT_LIMITS_PACKET = 3;
     private static final int CURSOR_MAX_SIZE = 256;
     private static final int CURSOR_KEEP_IMAGE = -1;
 
     static final int COORD_MAX = 65535;
-    static final int MAX_WIDTH = 1280;
-    static final int MAX_HEIGHT = 960;
+    private static final int MAX_DIMENSION = 4096;
+    private static final int MAX_PIXELS = 3840 * 2160;
+
+    record OutputLimits(int width, int height, int pixels) {
+        static final OutputLimits LEGACY = new OutputLimits(1280, 960, 1280 * 960);
+    }
 
     record Endpoint(int port, String key) {
         static Endpoint parse(String text) {
@@ -61,6 +67,7 @@ final class Bridge implements AutoCloseable {
     interface Listener {
         void onFrame(Bridge source, Frame frame);
         void onCursor(Bridge source, Cursor cursor);
+        void onOutputLimits(Bridge source, OutputLimits limits);
         void onFailure(Bridge source);
     }
 
@@ -70,7 +77,7 @@ final class Bridge implements AutoCloseable {
     private final Socket socket = new Socket();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ArrayBlockingQueue<Input> input = new ArrayBlockingQueue<>(512);
-    private final ArrayBlockingQueue<byte[]> buffers = new ArrayBlockingQueue<>(3);
+    private final ArrayBlockingQueue<byte[]> buffers = new ArrayBlockingQueue<>(2);
     private final AtomicReference<Frame> pendingFrame = new AtomicReference<>();
     private final AtomicReference<Cursor> pendingCursor = new AtomicReference<>();
     private final AtomicBoolean cursorPosted = new AtomicBoolean();
@@ -117,6 +124,11 @@ final class Bridge implements AutoCloseable {
             writer.start();
             boolean firstFrame = true;
             CursorImage cursorImage = null;
+            Runnable assumeLegacyLimits = () -> {
+                if (!closed.get()) {
+                    listener.onOutputLimits(this, OutputLimits.LEGACY);
+                }
+            };
             while (!closed.get()) {
                 int type = stream.readInt();
                 int a = stream.readInt();
@@ -126,22 +138,42 @@ final class Bridge implements AutoCloseable {
                     postCursor(new Cursor(a, b, cursorImage));
                     continue;
                 }
+                if (type == OUTPUT_LIMITS_PACKET && !firstFrame) {
+                    int pixels = stream.readInt();
+                    if (a < 320 || a > MAX_DIMENSION || b < 200 || b > MAX_DIMENSION ||
+                            pixels < 320 * 200 || pixels > MAX_PIXELS) {
+                        throw new IOException("Invalid Wayland output limits");
+                    }
+                    var limits = new OutputLimits(a, b, pixels);
+                    main.removeCallbacks(assumeLegacyLimits);
+                    main.post(() -> {
+                        if (!closed.get()) {
+                            listener.onOutputLimits(this, limits);
+                        }
+                    });
+                    continue;
+                }
                 int width = a;
                 int height = b;
-                if (type != FRAME_PACKET || width < 160 || width > MAX_WIDTH ||
-                        height < 120 || height > MAX_HEIGHT) {
+                if (type != FRAME_PACKET || width < 160 || width > MAX_DIMENSION ||
+                        height < 120 || height > MAX_DIMENSION || width * height > MAX_PIXELS) {
                     throw new IOException("Invalid Wayland frame");
                 }
 
                 int length = width * height * 4;
-                byte[] bytes = buffers.poll();
-                if (bytes == null || bytes.length != length) {
+                byte[] bytes;
+                do {
+                    bytes = buffers.poll();
+                } while (bytes != null && bytes.length != length);
+                if (bytes == null) {
                     bytes = new byte[length];
                 }
                 stream.readFully(bytes);
                 if (firstFrame) {
                     socket.setSoTimeout(0);
                     firstFrame = false;
+                    main.postDelayed(assumeLegacyLimits, 800);
+                    send(GET_OUTPUT_LIMITS, 0, 0, 0);
                     send(ENABLE_CURSOR, 0, 0, 0);
                 }
                 postFrame(new Frame(width, height, bytes));

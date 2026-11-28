@@ -38,6 +38,7 @@ final class DesktopView extends View {
     private final float density;
     private final int slop;
     private Bridge bridge;
+    private Bridge.OutputLimits outputLimits;
     private Bitmap bitmap;
     private Bitmap cursorBitmap;
     private Bridge.Cursor cursor;
@@ -87,6 +88,7 @@ final class DesktopView extends View {
 
     void connect(Bridge connection) {
         bridge = connection;
+        outputLimits = null;
         requestedWidth = requestedHeight = 0;
         bitmap = null;
         cursor = null;
@@ -166,17 +168,21 @@ final class DesktopView extends View {
         }
     }
 
+    void setOutputLimits(Bridge.OutputLimits limits) {
+        outputLimits = limits;
+        updateResolution();
+    }
+
     int desktopScale() {
         return desktopScale;
     }
 
     int maxDesktopScale() {
-        if (getWidth() == 0 || getHeight() == 0) {
+        if (outputLimits == null || getWidth() == 0 || getHeight() == 0) {
             return MAX_SCALE;
         }
-        float fitted = Math.min(1f, maxResolutionFactor());
         return Math.max(DEFAULT_SCALE, Math.min(MAX_SCALE,
-                Math.round(DEFAULT_SCALE * fitted / minResolutionFactor())));
+                (int) Math.round(DEFAULT_SCALE / minResolutionFactor())));
     }
 
     void setDesktopScale(int percentage) {
@@ -191,23 +197,32 @@ final class DesktopView extends View {
         scaleUpdate.run();
     }
 
-    private float maxResolutionFactor() {
-        return Math.min((float) Bridge.MAX_WIDTH / getWidth(), (float) Bridge.MAX_HEIGHT / getHeight());
+    private double maxResolutionFactor() {
+        double width = getWidth();
+        double height = getHeight();
+        double dimensionLimit = Math.min(outputLimits.width() / width, outputLimits.height() / height);
+        return Math.min(dimensionLimit, Math.sqrt(outputLimits.pixels() / (width * height)));
     }
 
-    private float minResolutionFactor() {
-        return Math.max((float) MIN_DESKTOP_WIDTH / getWidth(), (float) MIN_DESKTOP_HEIGHT / getHeight());
+    private double minResolutionFactor() {
+        return Math.max((double) MIN_DESKTOP_WIDTH / getWidth(), (double) MIN_DESKTOP_HEIGHT / getHeight());
     }
 
     private void updateResolution() {
-        if (bridge == null || getWidth() == 0 || getHeight() == 0) {
+        if (bridge == null || outputLimits == null || getWidth() == 0 || getHeight() == 0) {
             return;
         }
-        float ceiling = maxResolutionFactor();
-        float scaled = Math.min(1f, ceiling) * DEFAULT_SCALE / desktopScale;
-        float factor = Math.min(ceiling, Math.max(scaled, minResolutionFactor()));
-        int width = Math.max(MIN_DESKTOP_WIDTH, Math.round(getWidth() * factor));
-        int height = Math.max(MIN_DESKTOP_HEIGHT, Math.round(getHeight() * factor));
+        double factor = Math.min(maxResolutionFactor(),
+                                 Math.max((double) DEFAULT_SCALE / desktopScale, minResolutionFactor()));
+        int width = Math.max(MIN_DESKTOP_WIDTH, (int) Math.floor(getWidth() * factor + 1e-6));
+        int height = Math.max(MIN_DESKTOP_HEIGHT, (int) Math.floor(getHeight() * factor + 1e-6));
+        if (width * height > outputLimits.pixels()) {
+            if (width == MIN_DESKTOP_WIDTH) {
+                height = outputLimits.pixels() / width;
+            } else {
+                width = outputLimits.pixels() / height;
+            }
+        }
         if (width != requestedWidth || height != requestedHeight) {
             requestedWidth = width;
             requestedHeight = height;
