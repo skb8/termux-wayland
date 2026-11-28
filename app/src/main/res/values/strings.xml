@@ -1,0 +1,16 @@
+<resources>
+    <string name="app_name">Termux Wayland</string>
+    <string name="session_hint">Port:session key</string>
+    <string name="setup">Start termux-wayland in Termux and paste the connection code here.</string>
+    <string name="connect">Connect</string>
+    <string name="connecting">Connecting…</string>
+    <string name="disconnect">Disconnect</string>
+    <string name="connection_failed">Connection lost or refused. Check the code and the compositor in Termux.</string>
+    <string name="invalid_code">Use the port and 32-character key printed in Termux.</string>
+    <string name="direct_touch">Touch</string>
+    <string name="trackpad">Trackpad</string>
+    <string name="keyboard">Keyboard</string>
+    <string name="fullscreen">Fullscreen</string>
+    <string name="exit_fullscreen">Exit fullscreen</string>
+    <string name="display">Wayland display</string>
+</resources>
