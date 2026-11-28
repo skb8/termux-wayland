@@ -57,7 +57,7 @@ static int create_x11_listener(struct xwayland *xwayland) {
         return -1;
     }
 
-    int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (listener < 0) {
         perror("Could not open an X11 socket");
         return -1;
@@ -178,7 +178,7 @@ struct xwayland *xwayland_start(struct server *server, const char *socket, unsig
         sigaddset(&signals, SIGCHLD);
         if (sigprocmask(SIG_UNBLOCK, &signals, NULL) < 0 ||
             fcntl(pipe_fds[1], F_SETFD, 0) < 0 || fcntl(listener, F_SETFD, 0) < 0 ||
-            setenv("DISPLAY", xwayland->socket_path, 1) < 0 ||
+            unsetenv("DISPLAY") < 0 ||
             setenv("WAYLAND_DISPLAY", socket, 1) < 0 || unsetenv("WAYLAND_SOCKET") < 0) {
             perror("Could not prepare the Xwayland process");
             _exit(EXIT_FAILURE);
