@@ -17,10 +17,13 @@ struct bridge {
     struct wl_event_source *peer_event;
     struct wl_event_source *auth_timer;
     int listener;
+    unsigned int port;
     int peer;
     char token[TW_TOKEN_SIZE + 1];
+    char server_proof[TW_TOKEN_SIZE + 1];
     bool authenticated;
-    unsigned char received[TW_TOKEN_SIZE];
+    bool send_server_proof;
+    unsigned char received[TW_TOKEN_SIZE + 1];
     size_t received_size;
     unsigned char *frame;
     size_t frame_size;
@@ -43,6 +46,7 @@ static void disconnect(struct bridge *bridge) {
         seat_input(bridge->server->seat, TW_RESET_INPUT, 0, 0, 0);
     bridge->received_size = 0;
     bridge->authenticated = false;
+    bridge->send_server_proof = false;
     bridge->frame_size = 0;
     bridge->frame_offset = 0;
     bridge->frame_pending = false;
@@ -54,13 +58,15 @@ static int auth_timeout(void *data) {
 }
 
 static bool authenticate(struct bridge *bridge) {
+    bool wants_proof = bridge->received[0] == '!';
     unsigned int mismatch = 0;
     for (size_t i = 0; i < TW_TOKEN_SIZE; ++i)
-        mismatch |= bridge->received[i] ^ (unsigned char)bridge->token[i];
+        mismatch |= bridge->received[i + wants_proof] ^ (unsigned char)bridge->token[i];
     if (mismatch)
         return false;
 
     bridge->authenticated = true;
+    bridge->send_server_proof = wants_proof;
     wl_event_source_timer_update(bridge->auth_timer, 0);
     bridge_present(bridge);
     return true;
@@ -81,7 +87,9 @@ static void dispatch_input(struct bridge *bridge) {
 
 static bool read_peer(struct bridge *bridge) {
     for (int count = 0; count < 128; ++count) {
-        size_t length = bridge->authenticated ? sizeof(struct tw_message) : TW_TOKEN_SIZE;
+        size_t length = sizeof(struct tw_message);
+        if (!bridge->authenticated)
+            length = TW_TOKEN_SIZE + (bridge->received_size > 0 && bridge->received[0] == '!');
         ssize_t received = recv(bridge->peer, bridge->received + bridge->received_size,
                                 length - bridge->received_size, 0);
         if (received == 0)
@@ -93,6 +101,8 @@ static bool read_peer(struct bridge *bridge) {
         }
 
         bridge->received_size += (size_t)received;
+        if (!bridge->authenticated && bridge->received[0] == '!')
+            length = TW_TOKEN_SIZE + 1;
         if (bridge->received_size != length)
             continue;
 
@@ -153,7 +163,7 @@ static int accept_peer(int fd, uint32_t mask, void *data) {
     return 0;
 }
 
-static bool generate_token(char token[TW_TOKEN_SIZE + 1]) {
+bool generate_token(char token[TW_TOKEN_SIZE + 1]) {
     unsigned char entropy[TW_TOKEN_SIZE / 2];
     FILE *random = fopen("/dev/urandom", "re");
     if (!random)
@@ -177,10 +187,11 @@ struct bridge *bridge_create(struct server *server) {
     bridge->server = server;
     bridge->peer = -1;
     bridge->listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    bridge->frame = malloc(3 * sizeof(uint32_t) + TW_MAX_WIDTH * TW_MAX_HEIGHT * 4);
+    bridge->frame = malloc(TW_TOKEN_SIZE + 3 * sizeof(uint32_t) + TW_MAX_WIDTH * TW_MAX_HEIGHT * 4);
     struct sockaddr_in address = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     socklen_t size = sizeof(address);
     if (bridge->listener < 0 || !bridge->frame || !generate_token(bridge->token) ||
+        !generate_token(bridge->server_proof) ||
         bind(bridge->listener, (struct sockaddr *)&address, size) < 0 ||
         listen(bridge->listener, 4) < 0 ||
         getsockname(bridge->listener, (struct sockaddr *)&address, &size) < 0)
@@ -192,13 +203,20 @@ struct bridge *bridge_create(struct server *server) {
     if (!bridge->auth_timer || !bridge->listener_event)
         goto failure;
 
-    printf("Connection code: %u:%s\n", ntohs(address.sin_port), bridge->token);
+    bridge->port = ntohs(address.sin_port);
+    printf("Connection code: %u:%s\n", bridge->port, bridge->token);
     fflush(stdout);
     return bridge;
 
 failure:
     bridge_destroy(bridge);
     return NULL;
+}
+
+void bridge_announce_session(struct bridge *bridge) {
+    char endpoint[6 + TW_TOKEN_SIZE + 1];
+    snprintf(endpoint, sizeof(endpoint), "%u:%s", bridge->port, bridge->token);
+    android_announce_session(endpoint, bridge->server_proof);
 }
 
 void bridge_destroy(struct bridge *bridge) {
@@ -259,9 +277,13 @@ void bridge_present(struct bridge *bridge) {
 
     struct server *server = bridge->server;
     uint32_t header[] = { htonl(TW_FRAME), htonl((uint32_t)server->width), htonl((uint32_t)server->height) };
-    memcpy(bridge->frame, header, sizeof(header));
-    paint_pixels(server, bridge->frame + sizeof(header));
-    bridge->frame_size = sizeof(header) + (size_t)server->width * server->height * 4;
+    size_t proof_size = bridge->send_server_proof ? TW_TOKEN_SIZE : 0;
+    if (proof_size)
+        memcpy(bridge->frame, bridge->server_proof, proof_size);
+    bridge->send_server_proof = false;
+    memcpy(bridge->frame + proof_size, header, sizeof(header));
+    paint_pixels(server, bridge->frame + proof_size + sizeof(header));
+    bridge->frame_size = proof_size + sizeof(header) + (size_t)server->width * server->height * 4;
     bridge->frame_pending = false;
     wl_event_source_fd_update(bridge->peer_event, WL_EVENT_READABLE | WL_EVENT_WRITABLE);
 }

@@ -1,6 +1,8 @@
 package io.github.skb8.termuxwayland;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -35,15 +37,25 @@ public final class MainActivity extends Activity implements Bridge.Listener {
     private DesktopView desktop;
     private Bridge connection;
     private EditText code;
-    private Button connect, ctrl, alt;
+    private Button connect, ctrl, alt, resetPairing;
     private TextView status;
     private View setup, session;
     private boolean trackpad;
     private boolean immersive;
+    private SharedPreferences pairingPreferences;
+    private AlertDialog pairingDialog;
+    private SessionReceiver.Offer lastOffer, activeOffer;
+    private boolean started;
+    private final SharedPreferences.OnSharedPreferenceChangeListener offerListener = (preferences, key) -> {
+        if (SessionReceiver.OFFER.equals(key)) {
+            connectPendingSession();
+        }
+    };
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        pairingPreferences = SessionReceiver.preferences(this);
         getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         var root = new FrameLayout(this);
         root.setBackgroundColor(BACKGROUND);
@@ -82,6 +94,15 @@ public final class MainActivity extends Activity implements Bridge.Listener {
         var instructions = label(R.string.setup, 16, SECONDARY);
         addWithTop(form, instructions, 12);
 
+        var manual = new LinearLayout(this);
+        manual.setOrientation(LinearLayout.VERTICAL);
+        manual.setVisibility(View.GONE);
+        var manualButton = button(getString(R.string.manual_connect), view -> {
+            manual.setVisibility(manual.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+        });
+        addWithTop(form, manualButton, 18);
+        form.addView(manual);
+
         code = new EditText(this);
         code.setSingleLine();
         code.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS |
@@ -98,15 +119,22 @@ public final class MainActivity extends Activity implements Bridge.Listener {
             if (action != EditorInfo.IME_ACTION_GO) {
                 return false;
             }
-            openConnection();
+            openManualConnection();
             return true;
         });
-        addWithTop(form, code, 22);
+        addWithTop(manual, code, 12);
 
-        connect = button(getString(R.string.connect), view -> openConnection());
+        connect = button(getString(R.string.connect), view -> openManualConnection());
         connect.setBackground(panel(ACCENT));
         connect.setTextColor(BACKGROUND);
-        addWithTop(form, connect, 12);
+        addWithTop(manual, connect, 12);
+
+        resetPairing = button(getString(R.string.reset_pairing), view -> {
+            SessionReceiver.Offer.clear(pairingPreferences.edit().remove(SessionReceiver.TRUSTED_KEY));
+            lastOffer = null;
+            resetPairing.setVisibility(View.GONE);
+        });
+        addWithTop(form, resetPairing, 12);
 
         status = label(0, 14, SECONDARY);
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
@@ -244,7 +272,7 @@ public final class MainActivity extends Activity implements Bridge.Listener {
             return true;
         });
         menu.getMenu().add(R.string.disconnect).setOnMenuItemClickListener(item -> {
-            closeConnection(0);
+            disconnectSession();
             return true;
         });
         menu.show();
@@ -292,15 +320,83 @@ public final class MainActivity extends Activity implements Bridge.Listener {
         return Math.round(getResources().getDisplayMetrics().density * value);
     }
 
-    private void openConnection() {
-        if (connection != null) {
+    @Override
+    protected void onStart() {
+        super.onStart();
+        started = true;
+        if (connection == null) {
+            lastOffer = null;
+        }
+        pairingPreferences.registerOnSharedPreferenceChangeListener(offerListener);
+        connectPendingSession();
+    }
+
+    @Override
+    protected void onStop() {
+        started = false;
+        pairingPreferences.unregisterOnSharedPreferenceChangeListener(offerListener);
+        if (pairingDialog != null) {
+            pairingDialog.dismiss();
+        }
+        super.onStop();
+    }
+
+    private void connectPendingSession() {
+        String trusted = pairingPreferences.getString(SessionReceiver.TRUSTED_KEY, null);
+        resetPairing.setVisibility(trusted == null ? View.GONE : View.VISIBLE);
+        if (!started || connection != null || pairingDialog != null) {
             return;
         }
-        Bridge.Endpoint endpoint;
+
+        SessionReceiver.Offer offer = SessionReceiver.Offer.read(pairingPreferences);
+        if (offer == null || offer.equals(lastOffer)) {
+            return;
+        }
+        if (trusted != null) {
+            if (trusted.equals(offer.pairing())) {
+                openOfferedConnection(offer);
+            }
+            return;
+        }
+
+        pairingDialog = new AlertDialog.Builder(this)
+            .setTitle(R.string.pair_title)
+            .setMessage(R.string.pair_message)
+            .setPositiveButton(R.string.connect, (dialog, button) -> {
+                if (offer.equals(SessionReceiver.Offer.read(pairingPreferences))) {
+                    openOfferedConnection(offer);
+                }
+            })
+            .setNegativeButton(android.R.string.cancel, (dialog, button) -> {
+                if (offer.equals(SessionReceiver.Offer.read(pairingPreferences))) {
+                    SessionReceiver.Offer.clear(pairingPreferences.edit());
+                }
+            })
+            .create();
+        pairingDialog.setOnDismissListener(dialog -> {
+            pairingDialog = null;
+            if (!offer.equals(SessionReceiver.Offer.read(pairingPreferences))) {
+                connectPendingSession();
+            }
+        });
+        pairingDialog.show();
+    }
+
+    private void openOfferedConnection(SessionReceiver.Offer offer) {
+        lastOffer = offer;
+        openConnection(Bridge.Endpoint.parse(offer.endpoint()), offer);
+    }
+
+    private void openManualConnection() {
         try {
-            endpoint = Bridge.Endpoint.parse(code.getText().toString());
+            openConnection(Bridge.Endpoint.parse(code.getText().toString()), null);
         } catch (IllegalArgumentException invalid) {
             code.setError(getString(R.string.invalid_code));
+        }
+    }
+
+    private void openConnection(Bridge.Endpoint endpoint, SessionReceiver.Offer offer) {
+        if (connection != null) {
             return;
         }
 
@@ -308,7 +404,8 @@ public final class MainActivity extends Activity implements Bridge.Listener {
         status.setText(R.string.connecting);
         status.setVisibility(View.VISIBLE);
         connect.setEnabled(false);
-        connection = new Bridge(endpoint, this);
+        activeOffer = offer;
+        connection = new Bridge(endpoint, offer == null ? null : offer.proof(), this);
         desktop.connect(connection);
         connection.start();
     }
@@ -319,6 +416,9 @@ public final class MainActivity extends Activity implements Bridge.Listener {
             return;
         }
         if (session.getVisibility() != View.VISIBLE) {
+            if (activeOffer != null) {
+                pairingPreferences.edit().putString(SessionReceiver.TRUSTED_KEY, activeOffer.pairing()).apply();
+            }
             setup.setVisibility(View.GONE);
             session.setVisibility(View.VISIBLE);
             desktop.requestFocus();
@@ -330,7 +430,15 @@ public final class MainActivity extends Activity implements Bridge.Listener {
     public void onFailure(Bridge source) {
         if (source == connection) {
             closeConnection(R.string.connection_failed);
+            connectPendingSession();
         }
+    }
+
+    private void disconnectSession() {
+        if (activeOffer != null && activeOffer.equals(SessionReceiver.Offer.read(pairingPreferences))) {
+            SessionReceiver.Offer.clear(pairingPreferences.edit());
+        }
+        closeConnection(0);
     }
 
     private void closeConnection(int message) {
@@ -339,12 +447,15 @@ public final class MainActivity extends Activity implements Bridge.Listener {
             connection.close();
             connection = null;
         }
+        activeOffer = null;
         setFullscreenMode(false);
         desktop.connect(null);
         session.setVisibility(View.GONE);
         setup.setVisibility(View.VISIBLE);
         resetModifiers();
         connect.setEnabled(true);
+        resetPairing.setVisibility(pairingPreferences.contains(SessionReceiver.TRUSTED_KEY) ?
+                                   View.VISIBLE : View.GONE);
         status.setVisibility(message == 0 ? View.GONE : View.VISIBLE);
         if (message != 0) {
             status.setText(message);
@@ -391,7 +502,7 @@ public final class MainActivity extends Activity implements Bridge.Listener {
         if (immersive) {
             setFullscreenMode(false);
         } else if (connection != null) {
-            closeConnection(0);
+            disconnectSession();
         } else {
             super.onBackPressed();
         }

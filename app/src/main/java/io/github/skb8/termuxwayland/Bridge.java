@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -55,6 +56,7 @@ final class Bridge implements AutoCloseable {
     }
 
     private final Endpoint endpoint;
+    private final String proof;
     private final Listener listener;
     private final Socket socket = new Socket();
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -66,8 +68,9 @@ final class Bridge implements AutoCloseable {
     private final Thread reader = new Thread(this::read, "Wayland frames");
     private final Thread writer = new Thread(this::write, "Wayland input");
 
-    Bridge(Endpoint endpoint, Listener listener) {
+    Bridge(Endpoint endpoint, String proof, Listener listener) {
         this.endpoint = endpoint;
+        this.proof = proof;
         this.listener = listener;
     }
 
@@ -88,10 +91,19 @@ final class Bridge implements AutoCloseable {
             socket.setSoTimeout(5000);
 
             var output = new DataOutputStream(socket.getOutputStream());
-            output.write(endpoint.key().getBytes(StandardCharsets.US_ASCII));
-            writer.start();
+            String authentication = proof == null ? endpoint.key() : "!" + endpoint.key();
+            output.write(authentication.getBytes(StandardCharsets.US_ASCII));
 
             var stream = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 64 * 1024));
+            if (proof != null) {
+                byte[] expected = proof.getBytes(StandardCharsets.US_ASCII);
+                byte[] received = new byte[expected.length];
+                stream.readFully(received);
+                if (!MessageDigest.isEqual(received, expected)) {
+                    throw new IOException("Invalid Wayland server proof");
+                }
+            }
+            writer.start();
             boolean firstFrame = true;
             while (!closed.get()) {
                 int type = stream.readInt();

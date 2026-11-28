@@ -1,7 +1,11 @@
 <resources>
     <string name="app_name">Termux Wayland</string>
+    <string name="pair_title">Connect to this Termux session?</string>
+    <string name="pair_message">Approve if you just started termux-wayland. Future sessions from this installation will connect automatically.</string>
+    <string name="reset_pairing">Forget Termux pairing</string>
+    <string name="manual_connect">Connect with a code</string>
     <string name="session_hint">Port:session key</string>
-    <string name="setup">Start termux-wayland in Termux and paste the connection code here.</string>
+    <string name="setup">Start termux-wayland in Termux. This app connects automatically after you approve the first session.</string>
     <string name="connect">Connect</string>
     <string name="connecting">Connecting…</string>
     <string name="disconnect">Disconnect</string>

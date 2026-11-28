@@ -7,7 +7,7 @@ XDG_SHELL := $(PROTOCOLS_DIR)/stable/xdg-shell/xdg-shell.xml
 BUILD := build/compositor
 WARNINGS := -std=c11 -Wall -Wextra -Werror
 SERVER_PACKAGES := wayland-server xkbcommon
-SERVER_SOURCES := compositor/main.c compositor/surface.c compositor/seat.c compositor/bridge.c compositor/xwayland.c
+SERVER_SOURCES := compositor/main.c compositor/surface.c compositor/seat.c compositor/bridge.c compositor/xwayland.c compositor/android.c
 SERVER_HEADERS := compositor/server.h compositor/wire.h compositor/xwayland.h
 
 .PHONY: all install test test-x11 clean

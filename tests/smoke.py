@@ -43,10 +43,10 @@ def lines(child, wanted):
     raise AssertionError(f"Expected {wanted}, received {seen}")
 
 
-def connect(port, token):
+def connect(port, token, *, automatic=False):
     stream = socket.create_connection(("127.0.0.1", port), timeout=5)
     # The protocol parser must work when a token spans several TCP reads.
-    stream.sendall(token[:8])
+    stream.sendall((b"!" if automatic else b"") + token[:8])
     stream.sendall(token[8:])
     return stream
 
@@ -81,10 +81,13 @@ def test_wayland(server, client):
             env["WAYLAND_DISPLAY"] = info[0].split("=")[1]
             port, token = info[1].split()[-1].split(":")
             port, token = int(port), token.encode()
-            with connect(port, b"z" * 32) as wrong:
-                assert wrong.recv(1) == b"", "Invalid token was accepted"
+            for automatic in (False, True):
+                with connect(port, b"z" * 32, automatic=automatic) as wrong:
+                    assert wrong.recv(1) == b"", "Invalid token was accepted"
 
-            with process([client], env) as wayland, connect(port, token) as peer, peer.makefile("rb") as stream:
+            with process([client], env) as wayland, connect(port, token, automatic=True) as peer, peer.makefile("rb") as stream:
+                proof = stream.read(32)
+                assert re.fullmatch(rb"[0-9a-f]{32}", proof) and proof != token
                 rendered_frame(stream, 960, 540)
                 lines(wayland, ["keymap", "configure 960 540", "frame done"])
                 send(peer, (1, 480, 320, 0))
@@ -101,10 +104,11 @@ def test_wayland(server, client):
                 lines(wayland, ["key 29 1"])
                 peer.shutdown(socket.SHUT_RDWR)
                 lines(wayland, ["key 29 0"])
-                with connect(port, token) as resumed, resumed.makefile("rb") as stream:
+                with connect(port, token, automatic=True) as resumed, resumed.makefile("rb") as stream:
+                    assert stream.read(32) == proof, "Server proof changed within the same session"
                     rendered_frame(stream, 480, 320)
 
-    print("Wayland frame, resize, input, authentication, and reconnect checks passed")
+    print("Wayland frame, resize, input, mutual authentication, and reconnect checks passed")
 
 
 def x11_frame(stream, width, height):

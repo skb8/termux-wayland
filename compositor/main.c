@@ -162,6 +162,9 @@ int main(int argc, char **argv) {
             goto finish;
     }
 
+    if (!xwayland)
+        bridge_announce_session(server.bridge);
+
     wl_display_run(server.display);
     if (xwayland_running(xwayland))
         status = EXIT_SUCCESS;

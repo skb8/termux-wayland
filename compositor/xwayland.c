@@ -108,6 +108,7 @@ static int display_ready(int fd, uint32_t events, void *data) {
             printf("DISPLAY=%s\n", xwayland->display);
             fflush(stdout);
             close_ready_pipe(xwayland);
+            bridge_announce_session(xwayland->server->bridge);
         } else if (xwayland->ready_size <= digits) {
             return 0;
         } else {

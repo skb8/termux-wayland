@@ -63,7 +63,11 @@ void seat_destroy(struct seat *seat);
 void seat_focus(struct seat *seat, struct surface *surface);
 void seat_input(struct seat *seat, uint32_t type, int a, int b, int c);
 
+bool generate_token(char token[TW_TOKEN_SIZE + 1]);
+void android_announce_session(const char *endpoint, const char *proof);
+
 struct bridge *bridge_create(struct server *server);
+void bridge_announce_session(struct bridge *bridge);
 void bridge_destroy(struct bridge *bridge);
 void bridge_present(struct bridge *bridge);
 
