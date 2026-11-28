@@ -3,6 +3,7 @@ import os
 import re
 import select
 import socket
+import stat
 import struct
 import subprocess
 import tempfile
@@ -106,36 +107,51 @@ def test_wayland(server, client):
     print("Wayland frame, resize, input, authentication, and reconnect checks passed")
 
 
-def test_x11(server):
-    with tempfile.TemporaryDirectory() as runtime:
-        env = dict(os.environ, XDG_RUNTIME_DIR=runtime, XKB_DEFAULT_LAYOUT="us")
-        with process([server, ":117"], env) as compositor:
-            info = lines(compositor, [r"Connection code: [0-9]+:[0-9a-f]{32}",
-                                      r"DISPLAY=:117", r"XAUTHORITY=.+"])
-            for line in info:
-                if line.startswith(("DISPLAY=", "XAUTHORITY=")):
-                    name, value = line.split("=", 1)
-                    env[name] = value
-            port, token = next(line.split()[-1].split(":") for line in info if line.startswith("Connection code:"))
+def x11_frame(stream, width, height):
+    color = bytes.fromhex("1964cdff")
+    for _ in range(12):
+        w, h, pixels = frame(stream)
+        if (w, h) == (width, height) and pixels[:4] == color and pixels[-4:] == color:
+            return
+    raise AssertionError(f"X11 did not fill the output at {width}×{height}")
 
-            denied = subprocess.run(["xdpyinfo"], env=dict(env, XAUTHORITY=str(Path(runtime, "empty"))),
-                                    capture_output=True, timeout=5)
-            assert denied.returncode != 0, "Xwayland accepted a client without the cookie"
+
+def test_x11(server):
+    display = ":117"
+    pathname = Path("/tmp/.X11-unix/X117")
+    with tempfile.TemporaryDirectory() as runtime:
+        env = dict(os.environ, XDG_RUNTIME_DIR=runtime, XKB_DEFAULT_LAYOUT="us", DISPLAY=display)
+        env.pop("XAUTHORITY", None)
+        with process([server, display], env) as compositor:
+            info = lines(compositor, [r"Connection code: [0-9]+:[0-9a-f]{32}", f"DISPLAY={display}"])
+            assert stat.S_IMODE(pathname.stat().st_mode) == 0o600
+
+            with socket.socket(socket.AF_UNIX) as abstract:
+                try:
+                    abstract.connect("\0" + str(pathname))
+                except ConnectionRefusedError:
+                    pass
+                else:
+                    raise AssertionError("Xwayland also opened an abstract X11 socket")
+
+            duplicate = subprocess.run([server, display], env=env, capture_output=True, timeout=5)
+            assert duplicate.returncode != 0, "A second server took over the X11 display"
             subprocess.run(["xdpyinfo"], env=env, stdout=subprocess.DEVNULL, check=True, timeout=5)
 
+            port, token = next(line.split()[-1].split(":") for line in info if line.startswith("Connection code:"))
             with connect(int(port), token.encode()) as peer, peer.makefile("rb") as stream:
                 subprocess.run(["xsetroot", "-solid", "#1964cd"], env=env, check=True, timeout=5)
-                for _ in range(12):
-                    width, height, pixels = frame(stream)
-                    center = 4 * ((height // 2) * width + width // 2)
-                    if pixels[center:center + 4] == bytes.fromhex("1964cdff"):
-                        break
-                else:
-                    raise AssertionError("Did not receive the X11 root window frame")
+                x11_frame(stream, 960, 540)
 
-        assert not Path(env["XAUTHORITY"]).exists(), "Authority file survived server shutdown"
+                for width, height in [(440, 920), (1200, 480)]:
+                    send(peer, (1, width, height, 0))
+                    x11_frame(stream, width, height)
+                    dimensions = subprocess.check_output(["xdpyinfo"], env=env, text=True, timeout=5)
+                    assert re.search(rf"dimensions:\s+{width}x{height} pixels", dimensions), dimensions
 
-    print("Xwayland display, X11 authorization, root-window rendering, and cleanup checks passed")
+        assert not pathname.exists(), "X11 socket survived server shutdown"
+
+    print("Xwayland DISPLAY-only connection, socket isolation, rotation, and cleanup checks passed")
 
 
 if __name__ == "__main__":

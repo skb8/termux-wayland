@@ -2,10 +2,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -18,57 +20,68 @@ struct xwayland {
     struct wl_event_source *ready_event;
     pid_t child;
     int ready_fd;
-    char *authority;
+    char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    bool owns_socket;
     char display[12];
     char ready_number[12];
     size_t ready_size;
     bool failed;
 };
 
-static bool write_field(FILE *file, const void *bytes, uint16_t length) {
-    unsigned char header[] = { (unsigned char)(length >> 8), (unsigned char)length };
-    return fwrite(header, 1, sizeof(header), file) == sizeof(header) &&
-           fwrite(bytes, 1, length, file) == length;
-}
-
-static bool create_authority(struct xwayland *xwayland) {
-    unsigned char cookie[16];
-    FILE *random = fopen("/dev/urandom", "re");
-    if (!random)
-        return false;
-
-    size_t count = fread(cookie, 1, sizeof(cookie), random);
-    fclose(random);
-    if (count != sizeof(cookie))
-        return false;
-
-    if (asprintf(&xwayland->authority, "%s/Xauthority-%s-XXXXXX", getenv("XDG_RUNTIME_DIR"),
-                 xwayland->display + 1) < 0)
-        return false;
-
-    int fd = mkstemp(xwayland->authority);
-    if (fd < 0) {
-        free(xwayland->authority);
-        xwayland->authority = NULL;
-        return false;
+static int create_x11_listener(struct xwayland *xwayland) {
+#ifdef __ANDROID__
+    const char *prefix = getenv("PREFIX");
+    if (!prefix || prefix[0] != '/') {
+        fputs("Set PREFIX to the Termux installation directory.\n", stderr);
+        return -1;
+    }
+    char directory[sizeof(xwayland->socket_path)];
+    int length = snprintf(directory, sizeof(directory), "%s/tmp/.X11-unix", prefix);
+    if (length < 0 || (size_t)length >= sizeof(directory)) {
+        fputs("The Termux X11 socket directory is too long.\n", stderr);
+        return -1;
+    }
+#else
+    const char *directory = "/tmp/.X11-unix";
+#endif
+    if (mkdir(directory, 01777) < 0 && errno != EEXIST) {
+        perror("Could not create the X11 socket directory");
+        return -1;
     }
 
-    FILE *file = fdopen(fd, "wb");
-    if (!file) {
-        close(fd);
-        return false;
+    struct sockaddr_un address = { .sun_family = AF_UNIX };
+    int path_length = snprintf(address.sun_path, sizeof(address.sun_path), "%s/X%s",
+                               directory, xwayland->display + 1);
+    if (path_length < 0 || (size_t)path_length >= sizeof(address.sun_path)) {
+        fputs("The X11 socket path is too long.\n", stderr);
+        return -1;
     }
 
-    // FamilyWild lets Xlib match the local display without depending on the hostname.
-    unsigned char family[] = { 0xff, 0xff };
-    const char method[] = "MIT-MAGIC-COOKIE-1";
-    const char *number = xwayland->display + 1;
-    bool written = fwrite(family, 1, sizeof(family), file) == sizeof(family) &&
-                   write_field(file, "", 0) &&
-                   write_field(file, number, (uint16_t)strlen(number)) &&
-                   write_field(file, method, sizeof(method) - 1) &&
-                   write_field(file, cookie, sizeof(cookie));
-    return fclose(file) == 0 && written;
+    int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listener < 0) {
+        perror("Could not open an X11 socket");
+        return -1;
+    }
+
+    // Only processes under our Unix UID can connect to this pathname socket.
+    mode_t previous_mask = umask(0177);
+    int bound = bind(listener, (struct sockaddr *)&address, sizeof(address));
+    int bind_error = errno;
+    umask(previous_mask);
+    if (bound < 0) {
+        fprintf(stderr, "Could not bind %s: %s\n", address.sun_path, strerror(bind_error));
+        close(listener);
+        return -1;
+    }
+
+    memcpy(xwayland->socket_path, address.sun_path, (size_t)path_length + 1);
+    xwayland->owns_socket = true;
+    if (listen(listener, 16) < 0) {
+        perror("Could not listen on the X11 socket");
+        close(listener);
+        return -1;
+    }
+    return listener;
 }
 
 static void close_ready_pipe(struct xwayland *xwayland) {
@@ -92,7 +105,7 @@ static int display_ready(int fd, uint32_t events, void *data) {
         size_t digits = strlen(xwayland->display + 1);
         if (xwayland->ready_size == digits + 1 && xwayland->ready_number[digits] == '\n' &&
             memcmp(xwayland->ready_number, xwayland->display + 1, digits) == 0) {
-            printf("DISPLAY=%s\nXAUTHORITY=%s\n", xwayland->display, xwayland->authority);
+            printf("DISPLAY=%s\n", xwayland->display);
             fflush(stdout);
             close_ready_pipe(xwayland);
         } else if (xwayland->ready_size <= digits) {
@@ -132,10 +145,9 @@ struct xwayland *xwayland_start(struct server *server, const char *socket, unsig
     xwayland->server = server;
     xwayland->ready_fd = -1;
     snprintf(xwayland->display, sizeof(xwayland->display), ":%u", number);
-    if (!create_authority(xwayland)) {
-        fputs("Could not create Xwayland's authority file.\n", stderr);
+    int listener = create_x11_listener(xwayland);
+    if (listener < 0)
         goto failure;
-    }
 
     int pipe_fds[2];
     if (pipe2(pipe_fds, O_CLOEXEC | O_NONBLOCK) < 0) {
@@ -154,8 +166,10 @@ struct xwayland *xwayland_start(struct server *server, const char *socket, unsig
     xwayland->child = fork();
     if (xwayland->child == 0) {
         char fd[16];
+        char listener_fd[16];
         char size[32];
         snprintf(fd, sizeof(fd), "%d", pipe_fds[1]);
+        snprintf(listener_fd, sizeof(listener_fd), "%d", listener);
         snprintf(size, sizeof(size), "%dx%d", server->width, server->height);
         sigset_t signals;
         sigemptyset(&signals);
@@ -163,18 +177,22 @@ struct xwayland *xwayland_start(struct server *server, const char *socket, unsig
         sigaddset(&signals, SIGTERM);
         sigaddset(&signals, SIGCHLD);
         if (sigprocmask(SIG_UNBLOCK, &signals, NULL) < 0 ||
-            fcntl(pipe_fds[1], F_SETFD, 0) < 0 ||
+            fcntl(pipe_fds[1], F_SETFD, 0) < 0 || fcntl(listener, F_SETFD, 0) < 0 ||
+            setenv("DISPLAY", xwayland->socket_path, 1) < 0 ||
             setenv("WAYLAND_DISPLAY", socket, 1) < 0 || unsetenv("WAYLAND_SOCKET") < 0) {
             perror("Could not prepare the Xwayland process");
             _exit(EXIT_FAILURE);
         }
         execlp("Xwayland", "Xwayland", xwayland->display, "-shm", "-geometry", size,
-               "-noreset", "-nolisten", "tcp", "-auth", xwayland->authority, "-displayfd", fd, (char *)NULL);
+               "-noreset", "-nolisten", "tcp", "-listenfd", listener_fd,
+               "-displayfd", fd, (char *)NULL);
         perror("Could not start Xwayland (install the xwayland package)");
         _exit(EXIT_FAILURE);
     }
 
     close(pipe_fds[1]);
+    close(listener);
+    listener = -1;
     if (xwayland->child < 0) {
         perror("Could not fork Xwayland");
         goto failure;
@@ -182,6 +200,8 @@ struct xwayland *xwayland_start(struct server *server, const char *socket, unsig
     return xwayland;
 
 failure:
+    if (listener >= 0)
+        close(listener);
     xwayland_destroy(xwayland);
     return NULL;
 }
@@ -201,9 +221,7 @@ void xwayland_destroy(struct xwayland *xwayland) {
         kill(xwayland->child, SIGTERM);
         while (waitpid(xwayland->child, NULL, 0) < 0 && errno == EINTR) {}
     }
-    if (xwayland->authority) {
-        unlink(xwayland->authority);
-        free(xwayland->authority);
-    }
+    if (xwayland->owns_socket)
+        unlink(xwayland->socket_path);
     free(xwayland);
 }

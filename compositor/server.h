@@ -24,7 +24,6 @@ struct server {
     int width;
     int height;
     bool dirty;
-    bool fixed_output;
 };
 
 struct surface {

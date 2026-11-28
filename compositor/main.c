@@ -48,7 +48,7 @@ static void bind_output(struct wl_client *client, void *data, uint32_t version, 
 }
 
 void resize_output(struct server *server, int width, int height) {
-    if (server->fixed_output || width < 160 || height < 120 || width > TW_MAX_WIDTH || height > TW_MAX_HEIGHT ||
+    if (width < 160 || height < 120 || width > TW_MAX_WIDTH || height > TW_MAX_HEIGHT ||
         (width == server->width && height == server->height))
         return;
 
@@ -115,7 +115,7 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
-    struct server server = { .width = 960, .height = 540, .fixed_output = argc == 2 };
+    struct server server = { .width = 960, .height = 540 };
     wl_list_init(&server.surfaces);
     wl_list_init(&server.output_resources);
     server.display = wl_display_create();
