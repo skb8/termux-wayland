@@ -5,6 +5,8 @@
 #include "server.h"
 #include "xdg-shell-server.h"
 
+static void schedule_update(struct server *server);
+
 static void destroy_request(struct wl_client *client, struct wl_resource *resource) {
     (void)client;
     wl_resource_destroy(resource);
@@ -78,6 +80,7 @@ static void buffer_destroyed(struct wl_listener *listener, void *data) {
 static void destroy_surface(struct wl_resource *resource) {
     struct surface *surface = wl_resource_get_user_data(resource);
     surface->resource = NULL;
+    seat_cursor_surface_changed(surface->server->seat, surface, true);
     unmap(surface);
     if (surface->xdg)
         wl_resource_set_user_data(surface->xdg, NULL);
@@ -175,6 +178,7 @@ static bool copy_buffer(struct surface *surface, struct wl_resource *resource) {
     surface->pixels = pixels;
     surface->width = width;
     surface->height = height;
+    surface->has_alpha = format == WL_SHM_FORMAT_ARGB8888;
     wl_buffer_send_release(resource);
     return true;
 }
@@ -189,6 +193,9 @@ static void commit(struct wl_client *client, struct wl_resource *resource) {
         return;
     }
 
+    bool cursor_changed = surface->cursor_role &&
+        (surface->attach_pending || surface->scale != surface->pending_scale ||
+         surface->transform != surface->pending_transform);
     surface->scale = surface->pending_scale;
     surface->transform = surface->pending_transform;
     if (surface->attach_pending) {
@@ -215,7 +222,14 @@ static void commit(struct wl_client *client, struct wl_resource *resource) {
     }
     wl_list_insert_list(surface->callbacks.prev, &surface->pending_callbacks);
     wl_list_init(&surface->pending_callbacks);
-    schedule_repaint(surface->server);
+    if (surface->cursor_role) {
+        if (cursor_changed)
+            seat_cursor_surface_changed(surface->server->seat, surface, false);
+        if (!wl_list_empty(&surface->callbacks))
+            schedule_update(surface->server);
+    } else {
+        schedule_repaint(surface->server);
+    }
 }
 
 static const struct wl_surface_interface surface_implementation = {
@@ -394,6 +408,7 @@ static void get_toplevel(struct wl_client *client, struct wl_resource *resource,
         wl_client_post_no_memory(client);
         return;
     }
+    surface->toplevel_role = true;
     wl_resource_set_implementation(surface->toplevel, &toplevel_implementation, surface, destroy_toplevel);
 }
 
@@ -429,7 +444,7 @@ static const struct xdg_surface_interface xdg_implementation = {
 static void get_xdg_surface(struct wl_client *client, struct wl_resource *resource, uint32_t id,
                             struct wl_resource *handle) {
     struct surface *surface = wl_resource_get_user_data(handle);
-    if (surface->xdg) {
+    if (surface->xdg || surface->cursor_role) {
         wl_resource_post_error(resource, XDG_WM_BASE_ERROR_ROLE, "Surface already has a role");
         return;
     }
@@ -472,17 +487,24 @@ int init_surfaces(struct server *server) {
            wl_global_create(server->display, &xdg_wm_base_interface, 1, server, bind_shell) ? 0 : -1;
 }
 
-void schedule_repaint(struct server *server) {
-    if (server->dirty)
-        return;
-    server->dirty = true;
-    if (server->repaint_timer)
+static void schedule_update(struct server *server) {
+    if (!server->repaint_scheduled && server->repaint_timer) {
+        server->repaint_scheduled = true;
         wl_event_source_timer_update(server->repaint_timer, 16);
+    }
+}
+
+void schedule_repaint(struct server *server) {
+    server->dirty = true;
+    schedule_update(server);
 }
 
 void repaint(struct server *server) {
-    server->dirty = false;
-    bridge_present(server->bridge);
+    server->repaint_scheduled = false;
+    if (server->dirty) {
+        server->dirty = false;
+        bridge_present(server->bridge);
+    }
     uint32_t time = monotonic_ms();
     struct surface *surface;
     wl_list_for_each(surface, &server->surfaces, link) {

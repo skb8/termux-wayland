@@ -14,6 +14,11 @@ enum { KEY_COUNT = 768, BUTTON_LEFT = 272, BUTTON_COUNT = 8, TOUCH_COUNT = 32 };
 struct seat {
     struct server *server;
     struct surface *focus;
+    struct surface *cursor_surface;
+    uint32_t pointer_serial;
+    int cursor_hot_x, cursor_hot_y;
+    int cursor_touch;
+    bool cursor_hidden;
     struct wl_list keyboards;
     struct wl_list pointers;
     struct wl_list touches;
@@ -68,10 +73,10 @@ static void pointer_frame(struct wl_resource *resource) {
         wl_pointer_send_frame(resource);
 }
 
-static void pointer_enter(struct seat *seat, struct wl_resource *resource, uint32_t sequence) {
+static void pointer_enter(struct seat *seat, struct wl_resource *resource) {
     wl_fixed_t x, y;
     local_coords(seat, seat->pointer_x, seat->pointer_y, &x, &y);
-    wl_pointer_send_enter(resource, sequence, seat->focus->resource, x, y);
+    wl_pointer_send_enter(resource, seat->pointer_serial, seat->focus->resource, x, y);
     pointer_frame(resource);
 }
 
@@ -130,6 +135,7 @@ static void touch_cancel(struct seat *seat) {
         active |= seat->contacts[id];
         seat->contacts[id] = false;
     }
+    seat->cursor_touch = -1;
     if (!active)
         return;
 
@@ -173,14 +179,19 @@ void seat_focus(struct seat *seat, struct surface *surface) {
     }
 
     seat->focus = surface;
+    seat->cursor_surface = NULL;
+    seat->cursor_hidden = false;
+    seat->cursor_hot_x = seat->cursor_hot_y = 0;
+    bridge_cursor_changed(seat->server->bridge, true);
     sequence = serial(seat);
+    seat->pointer_serial = sequence;
     wl_resource_for_each(resource, &seat->keyboards) {
         if (focused_resource(seat, resource))
             keyboard_enter(seat, resource, sequence);
     }
     wl_resource_for_each(resource, &seat->pointers) {
         if (focused_resource(seat, resource))
-            pointer_enter(seat, resource, sequence);
+            pointer_enter(seat, resource);
     }
 }
 
@@ -188,12 +199,19 @@ static bool valid_position(int x, int y) {
     return x >= 0 && x <= TW_COORD_MAX && y >= 0 && y <= TW_COORD_MAX;
 }
 
+static void move_cursor(struct seat *seat, int x, int y) {
+    if (x == seat->pointer_x && y == seat->pointer_y)
+        return;
+    seat->pointer_x = x;
+    seat->pointer_y = y;
+    bridge_cursor_changed(seat->server->bridge, false);
+}
+
 static void pointer_move(struct seat *seat, int x, int y) {
     if (!valid_position(x, y))
         return;
 
-    seat->pointer_x = x;
-    seat->pointer_y = y;
+    move_cursor(seat, x, y);
     if (!seat->focus)
         return;
 
@@ -239,6 +257,13 @@ static void touch(struct seat *seat, uint32_t type, int id, int x, int y) {
 
     if (type != TW_TOUCH_MOVE)
         seat->contacts[id] = down;
+    if (down && seat->cursor_touch < 0)
+        seat->cursor_touch = id;
+    if (id == seat->cursor_touch) {
+        move_cursor(seat, x, y);
+        if (type == TW_TOUCH_UP)
+            seat->cursor_touch = -1;
+    }
 
     wl_fixed_t lx, ly;
     local_coords(seat, x, y, &lx, &ly);
@@ -292,9 +317,47 @@ static void release(struct wl_client *client, struct wl_resource *resource) {
     wl_resource_destroy(resource);
 }
 
+struct cursor_state seat_cursor_state(const struct seat *seat) {
+    return (struct cursor_state) {
+        .surface = seat->cursor_surface,
+        .x = seat->pointer_x,
+        .y = seat->pointer_y,
+        .hot_x = seat->cursor_hot_x,
+        .hot_y = seat->cursor_hot_y,
+        .hidden = seat->cursor_hidden,
+    };
+}
+
+void seat_cursor_surface_changed(struct seat *seat, struct surface *surface, bool destroyed) {
+    if (!seat || seat->cursor_surface != surface)
+        return;
+
+    if (destroyed) {
+        seat->cursor_surface = NULL;
+        seat->cursor_hot_x = seat->cursor_hot_y = 0;
+    }
+    bridge_cursor_changed(seat->server->bridge, true);
+}
+
 static void set_cursor(struct wl_client *client, struct wl_resource *resource, uint32_t sequence,
-                       struct wl_resource *surface, int32_t hot_x, int32_t hot_y) {
-    (void)client; (void)resource; (void)sequence; (void)surface; (void)hot_x; (void)hot_y;
+                       struct wl_resource *surface_resource, int32_t hot_x, int32_t hot_y) {
+    (void)client;
+    struct seat *seat = wl_resource_get_user_data(resource);
+    if (!focused_resource(seat, resource) || sequence != seat->pointer_serial)
+        return;
+
+    struct surface *surface = surface_resource ? wl_resource_get_user_data(surface_resource) : NULL;
+    if (surface && (surface->xdg || surface->toplevel_role)) {
+        wl_resource_post_error(resource, WL_POINTER_ERROR_ROLE, "Surface already has an xdg-shell role");
+        return;
+    }
+    if (surface)
+        surface->cursor_role = true;
+    seat->cursor_surface = surface;
+    seat->cursor_hidden = surface == NULL;
+    seat->cursor_hot_x = hot_x;
+    seat->cursor_hot_y = hot_y;
+    bridge_cursor_changed(seat->server->bridge, true);
 }
 
 static void remove_resource(struct wl_resource *resource) {
@@ -338,7 +401,7 @@ static void get_pointer(struct wl_client *client, struct wl_resource *resource, 
     struct wl_resource *device = new_device(client, resource, id, &wl_pointer_interface,
                                             &pointer_implementation, &seat->pointers);
     if (device && focused_resource(seat, device))
-        pointer_enter(seat, device, serial(seat));
+        pointer_enter(seat, device);
 }
 
 static void get_touch(struct wl_client *client, struct wl_resource *resource, uint32_t id) {
@@ -391,6 +454,7 @@ struct seat *seat_create(struct server *server) {
 
     seat->server = server;
     seat->pointer_x = seat->pointer_y = TW_COORD_MAX / 2;
+    seat->cursor_touch = -1;
     wl_list_init(&seat->keyboards);
     wl_list_init(&seat->pointers);
     wl_list_init(&seat->touches);

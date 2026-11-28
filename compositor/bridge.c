@@ -26,6 +26,11 @@ struct bridge {
     bool announced;
     uint32_t last_announcement;
     bool send_server_proof;
+    bool published;
+    bool cursor_enabled;
+    bool cursor_pending;
+    bool cursor_image_pending;
+    bool last_was_cursor;
     unsigned char received[TW_TOKEN_SIZE + 1];
     size_t received_size;
     unsigned char *frame;
@@ -33,6 +38,8 @@ struct bridge {
     size_t frame_offset;
     bool frame_pending;
 };
+
+static void prepare_output(struct bridge *bridge);
 
 static void disconnect(struct bridge *bridge) {
     if (bridge->peer_event) {
@@ -50,6 +57,8 @@ static void disconnect(struct bridge *bridge) {
     bridge->received_size = 0;
     bridge->authenticated = false;
     bridge->send_server_proof = false;
+    bridge->cursor_enabled = false;
+    bridge->cursor_pending = bridge->cursor_image_pending = bridge->last_was_cursor = false;
     bridge->frame_size = 0;
     bridge->frame_offset = 0;
     bridge->frame_pending = false;
@@ -84,7 +93,10 @@ static void dispatch_input(struct bridge *bridge) {
     int c = (int32_t)ntohl(message.c);
     if (type == TW_RESIZE)
         resize_output(bridge->server, a, b);
-    else
+    else if (type == TW_ENABLE_CURSOR && !bridge->cursor_enabled) {
+        bridge->cursor_enabled = true;
+        bridge_cursor_changed(bridge, true);
+    } else
         seat_input(bridge->server->seat, type, a, b, c);
 }
 
@@ -129,8 +141,7 @@ static bool write_peer(struct bridge *bridge) {
         bridge->frame_offset = 0;
         bridge->frame_size = 0;
         wl_event_source_fd_update(bridge->peer_event, WL_EVENT_READABLE);
-        if (bridge->frame_pending)
-            bridge_present(bridge);
+        prepare_output(bridge);
     }
     return true;
 }
@@ -151,7 +162,7 @@ static int accept_peer(int fd, uint32_t mask, void *data) {
     int peer = accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (peer < 0)
         return 0;
-    if (bridge->peer >= 0) {
+    if (!bridge->published || bridge->peer >= 0) {
         close(peer);
         return 0;
     }
@@ -208,8 +219,6 @@ struct bridge *bridge_create(struct server *server) {
 
     bridge->port = ntohs(address.sin_port);
     bridge->discovery = android_watch_sessions(server->loop, bridge);
-    printf("Connection code: %u:%s\n", bridge->port, bridge->token);
-    fflush(stdout);
     return bridge;
 
 failure:
@@ -217,9 +226,16 @@ failure:
     return NULL;
 }
 
+void bridge_publish(struct bridge *bridge) {
+    bridge->published = true;
+    printf("Connection code: %u:%s\n", bridge->port, bridge->token);
+    fflush(stdout);
+    bridge_announce_session(bridge);
+}
+
 void bridge_announce_session(struct bridge *bridge) {
     uint32_t now = monotonic_ms();
-    if (bridge->authenticated || (bridge->announced && now - bridge->last_announcement < 1000))
+    if (!bridge->published || bridge->authenticated || (bridge->announced && now - bridge->last_announcement < 1000))
         return;
 
     bridge->announced = true;
@@ -277,15 +293,91 @@ static void paint_pixels(struct server *server, unsigned char *pixels) {
     }
 }
 
-void bridge_present(struct bridge *bridge) {
-    if (!bridge || !bridge->authenticated)
-        return;
+static const char default_cursor[][17] = {
+    "X",
+    "XX",
+    "X.X",
+    "X..X",
+    "X...X",
+    "X....X",
+    "X.....X",
+    "X......X",
+    "X.......X",
+    "X........X",
+    "X.........X",
+    "X..........X",
+    "X...........X",
+    "X........XXXXX",
+    "X....X...X",
+    "X...XX...X",
+    "X..X  X...X",
+    "X.X   X...X",
+    "XX     X...X",
+    "       X...X",
+    "        XXX",
+};
 
-    if (bridge->frame_size) {
-        bridge->frame_pending = true;
-        return;
+static void append_cursor_image(struct bridge *bridge, struct cursor_state cursor) {
+    const struct surface *surface = cursor.surface;
+    int width = 0, height = 0;
+    int hot_x = 0, hot_y = 0;
+    bool use_surface = false;
+    if (!cursor.hidden && surface && surface->pixels) {
+        bool rotated = surface->transform % 2 != 0;
+        width = (rotated ? surface->height : surface->width) / surface->scale;
+        height = (rotated ? surface->width : surface->height) / surface->scale;
+        use_surface = width > 0 && width <= TW_CURSOR_MAX_SIZE && height > 0 && height <= TW_CURSOR_MAX_SIZE;
+        if (use_surface) {
+            hot_x = cursor.hot_x;
+            hot_y = cursor.hot_y;
+        }
+    }
+    if (!cursor.hidden && !use_surface) {
+        width = sizeof(default_cursor[0]) - 1;
+        height = sizeof(default_cursor) / sizeof(default_cursor[0]);
     }
 
+    uint32_t geometry[] = { htonl((uint32_t)width), htonl((uint32_t)height),
+                            htonl((uint32_t)hot_x), htonl((uint32_t)hot_y) };
+    memcpy(bridge->frame + bridge->frame_size, geometry, sizeof(geometry));
+    bridge->frame_size += sizeof(geometry);
+    unsigned char *output = bridge->frame + bridge->frame_size;
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            uint32_t color;
+            if (use_surface) {
+                color = sample(surface, x * surface->scale, y * surface->scale);
+                if (!surface->has_alpha)
+                    color |= 0xff000000;
+            } else {
+                char point = default_cursor[y][x];
+                color = point == 'X' ? 0xff15191b : point == '.' ? 0xfff4f7fa : 0;
+            }
+            *output++ = (unsigned char)(color >> 16);
+            *output++ = (unsigned char)(color >> 8);
+            *output++ = (unsigned char)color;
+            *output++ = (unsigned char)(color >> 24);
+        }
+    }
+    bridge->frame_size += (size_t)width * height * 4;
+}
+
+static void prepare_cursor(struct bridge *bridge) {
+    struct cursor_state cursor = seat_cursor_state(bridge->server->seat);
+    uint32_t header[] = { htonl(TW_CURSOR), htonl((uint32_t)cursor.x), htonl((uint32_t)cursor.y) };
+    memcpy(bridge->frame, header, sizeof(header));
+    bridge->frame_size = sizeof(header);
+    if (bridge->cursor_image_pending) {
+        append_cursor_image(bridge, cursor);
+    } else {
+        uint32_t unchanged[] = { htonl(TW_CURSOR_KEEP_IMAGE), 0, 0, 0 };
+        memcpy(bridge->frame + bridge->frame_size, unchanged, sizeof(unchanged));
+        bridge->frame_size += sizeof(unchanged);
+    }
+    bridge->cursor_pending = bridge->cursor_image_pending = false;
+}
+
+static void prepare_frame(struct bridge *bridge) {
     struct server *server = bridge->server;
     uint32_t header[] = { htonl(TW_FRAME), htonl((uint32_t)server->width), htonl((uint32_t)server->height) };
     size_t proof_size = bridge->send_server_proof ? TW_TOKEN_SIZE : 0;
@@ -296,5 +388,35 @@ void bridge_present(struct bridge *bridge) {
     paint_pixels(server, bridge->frame + proof_size + sizeof(header));
     bridge->frame_size = proof_size + sizeof(header) + (size_t)server->width * server->height * 4;
     bridge->frame_pending = false;
-    wl_event_source_fd_update(bridge->peer_event, WL_EVENT_READABLE | WL_EVENT_WRITABLE);
+}
+
+static void prepare_output(struct bridge *bridge) {
+    if (!bridge->authenticated || bridge->frame_size)
+        return;
+
+    if (bridge->cursor_pending && (!bridge->last_was_cursor || !bridge->frame_pending)) {
+        prepare_cursor(bridge);
+        bridge->last_was_cursor = true;
+    } else if (bridge->frame_pending) {
+        prepare_frame(bridge);
+        bridge->last_was_cursor = false;
+    }
+    if (bridge->frame_size)
+        wl_event_source_fd_update(bridge->peer_event, WL_EVENT_READABLE | WL_EVENT_WRITABLE);
+}
+
+void bridge_cursor_changed(struct bridge *bridge, bool image_changed) {
+    if (!bridge || !bridge->cursor_enabled)
+        return;
+
+    bridge->cursor_pending = true;
+    bridge->cursor_image_pending |= image_changed;
+    prepare_output(bridge);
+}
+
+void bridge_present(struct bridge *bridge) {
+    if (!bridge || !bridge->authenticated)
+        return;
+    bridge->frame_pending = true;
+    prepare_output(bridge);
 }

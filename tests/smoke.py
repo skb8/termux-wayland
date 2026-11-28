@@ -51,12 +51,32 @@ def connect(port, token, *, automatic=False):
     return stream
 
 
-def frame(stream):
-    kind, width, height = struct.unpack("!III", stream.read(12))
+def packet(stream):
+    kind, a, b = struct.unpack("!III", stream.read(12))
+    if kind == 2:
+        width, height, hot_x, hot_y = struct.unpack("!IIii", stream.read(16))
+        pixels = b"" if width == 0xFFFFFFFF else stream.read(width * height * 4)
+        return kind, (a, b, width, height, hot_x, hot_y, pixels)
     assert kind == 1, kind
-    pixels = stream.read(width * height * 4)
-    assert len(pixels) == width * height * 4
-    return width, height, pixels
+    pixels = stream.read(a * b * 4)
+    assert len(pixels) == a * b * 4
+    return kind, (a, b, pixels)
+
+
+def frame(stream):
+    for _ in range(12):
+        kind, payload = packet(stream)
+        if kind == 1:
+            return payload
+    raise AssertionError("No frame after cursor updates")
+
+
+def cursor(stream, matches):
+    for _ in range(12):
+        kind, payload = packet(stream)
+        if kind == 2 and matches(payload):
+            return payload
+    raise AssertionError("Did not receive the expected cursor update")
 
 
 def rendered_frame(stream, width, height):
@@ -85,30 +105,56 @@ def test_wayland(server, client):
                 with connect(port, b"z" * 32, automatic=automatic) as wrong:
                     assert wrong.recv(1) == b"", "Invalid token was accepted"
 
-            with process([client], env) as wayland, connect(port, token, automatic=True) as peer, peer.makefile("rb") as stream:
+            with connect(port, token, automatic=True) as peer, peer.makefile("rb") as stream:
                 proof = stream.read(32)
                 assert re.fullmatch(rb"[0-9a-f]{32}", proof) and proof != token
-                rendered_frame(stream, 960, 540)
-                lines(wayland, ["keymap", "configure 960 540", "frame done"])
-                send(peer, (1, 480, 320, 0))
-                rendered_frame(stream, 480, 320)
-                send(peer, (2, 32768, 32768, 0), (3, 272, 1, 0), (3, 272, 0, 0),
-                     (4, 0, 24, 1), (5, 2, 1000, 1000), (5, 8, 50000, 50000),
-                     (6, 2, 2000, 2000), (7, 2, 2000, 2000), (9, 30, 1, 0),
-                     (11, 48, 1, 0), (10, 0, 0, 0))
-                lines(wayland, ["pointer 239 159", "button 272 1", "button 272 0", "scroll 0 24",
-                                "touch down 2", "touch down 8", "touch move 2", "touch up 2",
-                                "key 30 1", "key 30 0", "key 42 1", "key 48 1",
-                                "key 48 0", "key 42 0", "touch cancel"])
-                send(peer, (9, 29, 1, 0))
-                lines(wayland, ["key 29 1"])
-                peer.shutdown(socket.SHUT_RDWR)
-                lines(wayland, ["key 29 0"])
-                with connect(port, token, automatic=True) as resumed, resumed.makefile("rb") as stream:
-                    assert stream.read(32) == proof, "Server proof changed within the same session"
+
+                frame(stream)
+                send(peer, (12, 0, 0, 0))
+                x, y, width, height, hot_x, hot_y, pixels = cursor(stream, lambda update: True)
+                assert (x, y, hot_x, hot_y) == (32767, 32767, 0, 0)
+                assert width > 0 and height > 0 and any(pixels[3::4])
+
+                with process([client], env) as wayland:
+                    shape, desktop_frame = None, False
+                    for _ in range(12):
+                        kind, update = packet(stream)
+                        if kind == 2 and update[2:6] == (4, 3, 1, 2):
+                            shape = update
+                        elif kind == 1:
+                            w, h, pixels = update
+                            desktop_frame |= (w, h) == (960, 540) and pixels[:4] == bytes.fromhex("2468b2ff")
+                        if shape and desktop_frame:
+                            break
+                    assert shape and desktop_frame, "Expected a desktop frame and a client cursor asset"
+                    assert shape[-1][:8] == bytes.fromhex("3020108000000000")
+                    assert shape[-1][-4:] == bytes.fromhex("305090ff")
+                    lines(wayland, ["keymap", "configure 960 540", "frame done"])
+                    send(peer, (1, 480, 320, 0))
                     rendered_frame(stream, 480, 320)
 
-    print("Wayland frame, resize, input, mutual authentication, and reconnect checks passed")
+                    send(peer, (2, 32768, 32768, 0))
+                    cursor(stream, lambda update: update[:3] == (32768, 32768, 0xFFFFFFFF))
+                    send(peer, (3, 273, 1, 0), (3, 273, 0, 0))
+                    cursor(stream, lambda update: update[2:4] == (0, 0))
+
+                    send(peer, (3, 272, 1, 0), (3, 272, 0, 0), (4, 0, 24, 1),
+                         (5, 2, 1000, 1000), (5, 8, 50000, 50000),
+                         (6, 2, 2000, 2000), (7, 2, 2000, 2000), (9, 30, 1, 0),
+                         (11, 48, 1, 0), (10, 0, 0, 0))
+                    lines(wayland, ["pointer 239 159", "button 272 1", "button 272 0", "scroll 0 24",
+                                    "touch down 2", "touch down 8", "touch move 2", "touch up 2",
+                                    "key 30 1", "key 30 0", "key 42 1", "key 48 1",
+                                    "key 48 0", "key 42 0", "touch cancel"])
+                    send(peer, (9, 29, 1, 0))
+                    lines(wayland, ["key 29 1"])
+                    peer.shutdown(socket.SHUT_RDWR)
+                    lines(wayland, ["key 29 0"])
+                    with connect(port, token, automatic=True) as resumed, resumed.makefile("rb") as stream:
+                        assert stream.read(32) == proof, "Server proof changed within the same session"
+                        rendered_frame(stream, 480, 320)
+
+    print("Wayland frame, resize, cursor, input, mutual authentication, and reconnect checks passed")
 
 
 def x11_frame(stream, width, height):
@@ -128,6 +174,7 @@ def test_x11(server):
         env.pop("XAUTHORITY", None)
         with process([server, display], env) as compositor:
             info = lines(compositor, [r"Connection code: [0-9]+:[0-9a-f]{32}", f"DISPLAY={display}"])
+            assert info[1] == f"DISPLAY={display}" and info[2].startswith("Connection code: ")
             assert stat.S_IMODE(pathname.stat().st_mode) == 0o600
 
             with socket.socket(socket.AF_UNIX) as abstract:

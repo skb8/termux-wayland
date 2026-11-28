@@ -7,6 +7,9 @@
 #define TW_DISCOVERY_PORT 24651
 #define TW_DISCOVERY_REQUEST "TW1?"
 #define TW_FRAME 1
+#define TW_CURSOR 2
+#define TW_CURSOR_MAX_SIZE 256
+#define TW_CURSOR_KEEP_IMAGE UINT32_MAX
 #define TW_MAX_WIDTH 1280
 #define TW_MAX_HEIGHT 960
 #define TW_COORD_MAX 65535
@@ -22,7 +25,8 @@ enum tw_input {
     TW_TOUCH_CANCEL,
     TW_KEY,
     TW_RESET_INPUT,
-    TW_TEXT_KEY
+    TW_TEXT_KEY,
+    TW_ENABLE_CURSOR
 };
 
 struct tw_message {

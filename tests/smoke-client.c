@@ -13,6 +13,8 @@ struct client {
     struct wl_compositor *compositor;
     struct wl_shm *shm;
     struct wl_surface *surface;
+    struct wl_surface *cursor;
+    uint32_t cursor_serial;
     struct xdg_wm_base *shell;
     struct wl_seat *seat;
     int width;
@@ -34,9 +36,8 @@ static void frame_done(void *data, struct wl_callback *callback, uint32_t time) 
 
 static const struct wl_callback_listener frame_listener = { frame_done };
 
-static void draw(struct client *client) {
-    int width = client->width;
-    int height = client->height;
+static struct wl_buffer *create_buffer(struct client *client, int width, int height, uint32_t format,
+                                       void (*paint)(uint32_t *, int, int)) {
     size_t size = (size_t)width * height * 4;
     int fd = memfd_create("smoke", MFD_CLOEXEC);
     if (fd < 0 || ftruncate(fd, (off_t)size) < 0)
@@ -44,18 +45,27 @@ static void draw(struct client *client) {
     uint32_t *pixels = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (pixels == MAP_FAILED)
         exit(EXIT_FAILURE);
-
-    for (int y = 0; y < height; ++y)
-        for (int x = 0; x < width; ++x)
-            pixels[(size_t)y * width + x] = x < width / 2 ? 0xff2468b2 : 0xffb26424;
+    paint(pixels, width, height);
 
     struct wl_shm_pool *pool = wl_shm_create_pool(client->shm, fd, (int)size);
-    struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, width, height, width * 4,
-                                                         WL_SHM_FORMAT_XRGB8888);
+    struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, width, height, width * 4, format);
     wl_buffer_add_listener(buffer, &buffer_listener, NULL);
     wl_shm_pool_destroy(pool);
     munmap(pixels, size);
     close(fd);
+    return buffer;
+}
+
+static void paint_frame(uint32_t *pixels, int width, int height) {
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+            pixels[(size_t)y * width + x] = x < width / 2 ? 0xff2468b2 : 0xffb26424;
+}
+
+static void draw(struct client *client) {
+    int width = client->width;
+    int height = client->height;
+    struct wl_buffer *buffer = create_buffer(client, width, height, WL_SHM_FORMAT_XRGB8888, paint_frame);
 
     struct wl_callback *callback = wl_surface_frame(client->surface);
     wl_callback_add_listener(callback, &frame_listener, NULL);
@@ -114,8 +124,22 @@ static const struct wl_keyboard_listener keyboard_listener = {
     keymap, keyboard_enter, keyboard_leave, keyboard_key, modifiers, repeat
 };
 
+static void paint_cursor(uint32_t *pixels, int width, int height) {
+    pixels[0] = 0x80302010;
+    pixels[width * height - 1] = 0xff305090;
+}
+
 static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t serial,
-                          struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y) {}
+                          struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y) {
+    struct client *client = data;
+    client->cursor_serial = serial;
+    if (!client->cursor)
+        client->cursor = wl_compositor_create_surface(client->compositor);
+    struct wl_buffer *buffer = create_buffer(client, 4, 3, WL_SHM_FORMAT_ARGB8888, paint_cursor);
+    wl_pointer_set_cursor(pointer, serial, client->cursor, 1, 2);
+    wl_surface_attach(client->cursor, buffer, 0, 0);
+    wl_surface_commit(client->cursor);
+}
 static void pointer_leave(void *data, struct wl_pointer *pointer, uint32_t serial,
                           struct wl_surface *surface) {}
 static void pointer_move(void *data, struct wl_pointer *pointer, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
@@ -123,6 +147,9 @@ static void pointer_move(void *data, struct wl_pointer *pointer, uint32_t time, 
 }
 static void pointer_button(void *data, struct wl_pointer *pointer, uint32_t serial,
                            uint32_t time, uint32_t button, uint32_t state) {
+    struct client *client = data;
+    if (button == 273 && state)
+        wl_pointer_set_cursor(pointer, client->cursor_serial, NULL, 0, 0);
     printf("button %u %u\n", button, state);
 }
 static void pointer_axis(void *data, struct wl_pointer *pointer, uint32_t time, uint32_t axis, wl_fixed_t value) {
@@ -168,7 +195,7 @@ static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t capabil
     if (capabilities & WL_SEAT_CAPABILITY_KEYBOARD)
         wl_keyboard_add_listener(wl_seat_get_keyboard(seat), &keyboard_listener, NULL);
     if (capabilities & WL_SEAT_CAPABILITY_POINTER)
-        wl_pointer_add_listener(wl_seat_get_pointer(seat), &pointer_listener, NULL);
+        wl_pointer_add_listener(wl_seat_get_pointer(seat), &pointer_listener, data);
     if (capabilities & WL_SEAT_CAPABILITY_TOUCH)
         wl_touch_add_listener(wl_seat_get_touch(seat), &touch_listener, NULL);
 }

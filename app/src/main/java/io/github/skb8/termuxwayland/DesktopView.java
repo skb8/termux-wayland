@@ -12,6 +12,7 @@ import android.text.InputType;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.PointerIcon;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.inputmethod.BaseInputConnection;
@@ -38,6 +39,9 @@ final class DesktopView extends View {
     private final int slop;
     private Bridge bridge;
     private Bitmap bitmap;
+    private Bitmap cursorBitmap;
+    private Bridge.Cursor cursor;
+    private boolean showCursor = true;
     private boolean trackpad;
     private boolean gesture;
     private boolean multiple;
@@ -85,6 +89,9 @@ final class DesktopView extends View {
         bridge = connection;
         requestedWidth = requestedHeight = 0;
         bitmap = null;
+        cursor = null;
+        cursorBitmap = null;
+        pointerX = pointerY = 0.5f;
         viewport.setEmpty();
         resetGesture();
         finishScaleChange();
@@ -100,11 +107,49 @@ final class DesktopView extends View {
         invalidate();
     }
 
+    void showCursor(Bridge.Cursor update) {
+        Bridge.CursorImage shape = update.shape();
+        if (cursor == null || shape != cursor.shape()) {
+            if (shape == null) {
+                cursorBitmap = null;
+            } else {
+                if (cursorBitmap == null || cursorBitmap.getWidth() != shape.width() ||
+                        cursorBitmap.getHeight() != shape.height()) {
+                    cursorBitmap = Bitmap.createBitmap(shape.width(), shape.height(), Bitmap.Config.ARGB_8888);
+                }
+                cursorBitmap.copyPixelsFromBuffer(ByteBuffer.wrap(shape.rgba()));
+            }
+        }
+        cursor = update;
+        invalidate();
+    }
+
+    void setShowCursor(boolean enabled) {
+        showCursor = enabled;
+        invalidate();
+    }
+
+    boolean showsCursor() {
+        return showCursor;
+    }
+
+    @Override
+    public PointerIcon onResolvePointerIcon(MotionEvent event, int pointerIndex) {
+        if (showCursor && bridge != null && bitmap != null) {
+            return PointerIcon.getSystemIcon(getContext(), PointerIcon.TYPE_NULL);
+        }
+        return super.onResolvePointerIcon(event, pointerIndex);
+    }
+
     void setTrackpad(boolean enabled) {
         resetGesture();
         send(Bridge.TOUCH_CANCEL, 0, 0, 0);
         trackpad = enabled;
         if (trackpad) {
+            if (cursor != null) {
+                pointerX = (float) cursor.x() / Bridge.COORD_MAX;
+                pointerY = (float) cursor.y() / Bridge.COORD_MAX;
+            }
             sendPointer();
         }
         invalidate();
@@ -196,9 +241,27 @@ final class DesktopView extends View {
         }
         paint.setStyle(Paint.Style.FILL);
         canvas.drawBitmap(bitmap, null, viewport, paint);
-        if (trackpad) {
-            canvas.save();
-            canvas.clipRect(viewport);
+        if (showCursor) {
+            drawCursor(canvas);
+        }
+    }
+
+    private void drawCursor(Canvas canvas) {
+        if (cursor != null && cursorBitmap == null) {
+            return;
+        }
+
+        canvas.save();
+        canvas.clipRect(viewport);
+        if (cursorBitmap != null) {
+            Bridge.CursorImage shape = cursor.shape();
+            float scale = viewport.width() / bitmap.getWidth();
+            float x = viewport.left + ((float) cursor.x() / Bridge.COORD_MAX) * (viewport.width() - scale);
+            float y = viewport.top + ((float) cursor.y() / Bridge.COORD_MAX) * (viewport.height() - scale);
+            canvas.translate(x, y);
+            canvas.scale(scale, scale);
+            canvas.drawBitmap(cursorBitmap, -(float) shape.hotX(), -(float) shape.hotY(), paint);
+        } else {
             canvas.translate(viewport.left + pointerX * viewport.width(), viewport.top + pointerY * viewport.height());
             canvas.scale(density, density);
             paint.setColor(Color.WHITE);
@@ -207,8 +270,8 @@ final class DesktopView extends View {
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(1);
             canvas.drawPath(arrow, paint);
-            canvas.restore();
         }
+        canvas.restore();
     }
 
     private static float unit(float number) {
@@ -231,6 +294,11 @@ final class DesktopView extends View {
     }
 
     private void sendTouch(MotionEvent event, int index, int type) {
+        if (index == 0 && cursor == null) {
+            pointerX = unit((event.getX(index) - viewport.left) / viewport.width());
+            pointerY = unit((event.getY(index) - viewport.top) / viewport.height());
+            invalidate();
+        }
         send(type, event.getPointerId(index),
              coordinate((event.getX(index) - viewport.left) / viewport.width()),
              coordinate((event.getY(index) - viewport.top) / viewport.height()));

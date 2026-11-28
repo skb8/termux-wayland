@@ -106,9 +106,8 @@ static int display_ready(int fd, uint32_t events, void *data) {
         if (xwayland->ready_size == digits + 1 && xwayland->ready_number[digits] == '\n' &&
             memcmp(xwayland->ready_number, xwayland->display + 1, digits) == 0) {
             printf("DISPLAY=%s\n", xwayland->display);
-            fflush(stdout);
             close_ready_pipe(xwayland);
-            bridge_announce_session(xwayland->server->bridge);
+            bridge_publish(xwayland->server->bridge);
         } else if (xwayland->ready_size <= digits) {
             return 0;
         } else {
@@ -129,11 +128,17 @@ static int display_ready(int fd, uint32_t events, void *data) {
 static int child_exited(int signal_number, void *data) {
     (void)signal_number;
     struct xwayland *xwayland = data;
-    if (waitpid(xwayland->child, NULL, WNOHANG) != xwayland->child)
+    int status;
+    if (waitpid(xwayland->child, &status, WNOHANG) != xwayland->child)
         return 0;
 
     xwayland->child = 0;
-    fprintf(stderr, "Xwayland on %s exited.\n", xwayland->display);
+    if (WIFSIGNALED(status))
+        fprintf(stderr, "Xwayland on %s was terminated by signal %d.\n",
+                xwayland->display, WTERMSIG(status));
+    else
+        fprintf(stderr, "Xwayland on %s exited with status %d.\n",
+                xwayland->display, WEXITSTATUS(status));
     wl_display_terminate(xwayland->server->display);
     return 0;
 }

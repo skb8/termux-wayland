@@ -24,6 +24,7 @@ struct server {
     int width;
     int height;
     bool dirty;
+    bool repaint_scheduled;
 };
 
 struct surface {
@@ -44,6 +45,9 @@ struct surface {
     int pending_scale;
     int transform;
     int pending_transform;
+    bool has_alpha;
+    bool cursor_role;
+    bool toplevel_role;
     bool attach_pending;
     bool mapped;
     bool configured;
@@ -61,6 +65,13 @@ void resize_output(struct server *server, int width, int height);
 struct seat *seat_create(struct server *server);
 void seat_destroy(struct seat *seat);
 void seat_focus(struct seat *seat, struct surface *surface);
+struct cursor_state {
+    struct surface *surface;
+    int x, y, hot_x, hot_y;
+    bool hidden;
+};
+struct cursor_state seat_cursor_state(const struct seat *seat);
+void seat_cursor_surface_changed(struct seat *seat, struct surface *surface, bool destroyed);
 void seat_input(struct seat *seat, uint32_t type, int a, int b, int c);
 
 bool generate_token(char token[TW_TOKEN_SIZE + 1]);
@@ -70,8 +81,10 @@ void android_stop_watching(struct android_discovery *discovery);
 void android_announce_session(const char *endpoint, const char *proof);
 
 struct bridge *bridge_create(struct server *server);
+void bridge_publish(struct bridge *bridge);
 void bridge_announce_session(struct bridge *bridge);
 void bridge_destroy(struct bridge *bridge);
+void bridge_cursor_changed(struct bridge *bridge, bool image_changed);
 void bridge_present(struct bridge *bridge);
 
 #endif

@@ -27,6 +27,12 @@ final class Bridge implements AutoCloseable {
     static final int KEY = 9;
     static final int RESET_INPUT = 10;
     static final int TEXT_KEY = 11;
+    private static final int ENABLE_CURSOR = 12;
+
+    private static final int FRAME_PACKET = 1;
+    private static final int CURSOR_PACKET = 2;
+    private static final int CURSOR_MAX_SIZE = 256;
+    private static final int CURSOR_KEEP_IMAGE = -1;
 
     static final int COORD_MAX = 65535;
     static final int MAX_WIDTH = 1280;
@@ -48,10 +54,13 @@ final class Bridge implements AutoCloseable {
     }
 
     record Frame(int width, int height, byte[] rgba) {}
+    record CursorImage(int width, int height, int hotX, int hotY, byte[] rgba) {}
+    record Cursor(int x, int y, CursorImage shape) {}
     private record Input(int type, int a, int b, int c) {}
 
     interface Listener {
         void onFrame(Bridge source, Frame frame);
+        void onCursor(Bridge source, Cursor cursor);
         void onFailure(Bridge source);
     }
 
@@ -63,6 +72,8 @@ final class Bridge implements AutoCloseable {
     private final ArrayBlockingQueue<Input> input = new ArrayBlockingQueue<>(512);
     private final ArrayBlockingQueue<byte[]> buffers = new ArrayBlockingQueue<>(3);
     private final AtomicReference<Frame> pendingFrame = new AtomicReference<>();
+    private final AtomicReference<Cursor> pendingCursor = new AtomicReference<>();
+    private final AtomicBoolean cursorPosted = new AtomicBoolean();
     private final AtomicBoolean framePosted = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final Thread reader = new Thread(this::read, "Wayland frames");
@@ -105,11 +116,20 @@ final class Bridge implements AutoCloseable {
             }
             writer.start();
             boolean firstFrame = true;
+            CursorImage cursorImage = null;
             while (!closed.get()) {
                 int type = stream.readInt();
-                int width = stream.readInt();
-                int height = stream.readInt();
-                if (type != 1 || width < 160 || width > MAX_WIDTH || height < 120 || height > MAX_HEIGHT) {
+                int a = stream.readInt();
+                int b = stream.readInt();
+                if (type == CURSOR_PACKET && !firstFrame) {
+                    cursorImage = readCursor(stream, a, b, cursorImage);
+                    postCursor(new Cursor(a, b, cursorImage));
+                    continue;
+                }
+                int width = a;
+                int height = b;
+                if (type != FRAME_PACKET || width < 160 || width > MAX_WIDTH ||
+                        height < 120 || height > MAX_HEIGHT) {
                     throw new IOException("Invalid Wayland frame");
                 }
 
@@ -122,11 +142,48 @@ final class Bridge implements AutoCloseable {
                 if (firstFrame) {
                     socket.setSoTimeout(0);
                     firstFrame = false;
+                    send(ENABLE_CURSOR, 0, 0, 0);
                 }
                 postFrame(new Frame(width, height, bytes));
             }
         } catch (IOException failure) {
             fail();
+        }
+    }
+
+    private CursorImage readCursor(DataInputStream stream, int x, int y, CursorImage previous) throws IOException {
+        int width = stream.readInt();
+        int height = stream.readInt();
+        int hotX = stream.readInt();
+        int hotY = stream.readInt();
+        if (x < 0 || x > COORD_MAX || y < 0 || y > COORD_MAX) {
+            throw new IOException("Invalid Wayland cursor position");
+        }
+        if (width == CURSOR_KEEP_IMAGE) {
+            return previous;
+        }
+        if (width == 0 && height == 0) {
+            return null;
+        }
+        if (width < 1 || width > CURSOR_MAX_SIZE || height < 1 || height > CURSOR_MAX_SIZE) {
+            throw new IOException("Invalid Wayland cursor size");
+        }
+
+        byte[] pixels = new byte[width * height * 4];
+        stream.readFully(pixels);
+        return new CursorImage(width, height, hotX, hotY, pixels);
+    }
+
+    private void postCursor(Cursor cursor) {
+        pendingCursor.set(cursor);
+        if (cursorPosted.compareAndSet(false, true)) {
+            main.post(() -> {
+                cursorPosted.set(false);
+                Cursor newest = pendingCursor.getAndSet(null);
+                if (newest != null && !closed.get()) {
+                    listener.onCursor(this, newest);
+                }
+            });
         }
     }
 

@@ -163,7 +163,7 @@ int main(int argc, char **argv) {
     }
 
     if (!xwayland)
-        bridge_announce_session(server.bridge);
+        bridge_publish(server.bridge);
 
     wl_display_run(server.display);
     if (xwayland_running(xwayland))
