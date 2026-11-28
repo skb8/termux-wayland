@@ -42,8 +42,7 @@ final class DesktopView extends View {
     private Bitmap bitmap;
     private Bitmap cursorBitmap;
     private Bridge.Cursor cursor;
-    private boolean showCursor = true;
-    private boolean trackpad;
+    private boolean trackpad = true;
     private boolean gesture;
     private boolean multiple;
     private boolean moved;
@@ -109,7 +108,7 @@ final class DesktopView extends View {
         invalidate();
     }
 
-    void showCursor(Bridge.Cursor update) {
+    void updateCursor(Bridge.Cursor update) {
         Bridge.CursorImage shape = update.shape();
         if (cursor == null || shape != cursor.shape()) {
             if (shape == null) {
@@ -126,18 +125,13 @@ final class DesktopView extends View {
         invalidate();
     }
 
-    void setShowCursor(boolean enabled) {
-        showCursor = enabled;
-        invalidate();
-    }
-
-    boolean showsCursor() {
-        return showCursor;
+    boolean isTrackpad() {
+        return trackpad;
     }
 
     @Override
     public PointerIcon onResolvePointerIcon(MotionEvent event, int pointerIndex) {
-        if (showCursor && bridge != null && bitmap != null) {
+        if (bridge != null && bitmap != null) {
             return PointerIcon.getSystemIcon(getContext(), PointerIcon.TYPE_NULL);
         }
         return super.onResolvePointerIcon(event, pointerIndex);
@@ -256,7 +250,7 @@ final class DesktopView extends View {
         }
         paint.setStyle(Paint.Style.FILL);
         canvas.drawBitmap(bitmap, null, viewport, paint);
-        if (showCursor) {
+        if (trackpad) {
             drawCursor(canvas);
         }
     }

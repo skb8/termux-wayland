@@ -35,7 +35,6 @@ public final class MainActivity extends Activity implements Bridge.Listener {
     private static final int FOREGROUND = Color.rgb(237, 247, 245);
     private static final int SECONDARY = Color.rgb(166, 186, 184);
     private static final String DESKTOP_SCALE = "desktop_scale";
-    private static final String SHOW_CURSOR = "show_cursor";
     private static final int ACCENT = Color.rgb(164, 235, 203);
 
     private DesktopView desktop;
@@ -44,7 +43,6 @@ public final class MainActivity extends Activity implements Bridge.Listener {
     private Button connect, ctrl, alt, resetPairing;
     private TextView status;
     private View setup, session;
-    private boolean trackpad;
     private boolean immersive;
     private SharedPreferences pairingPreferences;
     private AlertDialog pairingDialog;
@@ -162,7 +160,6 @@ public final class MainActivity extends Activity implements Bridge.Listener {
         desktop = new DesktopView(this);
         SharedPreferences displaySettings = getPreferences(MODE_PRIVATE);
         desktop.setDesktopScale(displaySettings.getInt(DESKTOP_SCALE, DesktopView.DEFAULT_SCALE));
-        desktop.setShowCursor(displaySettings.getBoolean(SHOW_CURSOR, true));
         layout.addView(desktop, new LinearLayout.LayoutParams(-1, 0, 1));
 
         var keyBar = new LinearLayout(this);
@@ -272,10 +269,9 @@ public final class MainActivity extends Activity implements Bridge.Listener {
 
     private void showSessionOptions(View anchor) {
         var menu = new PopupMenu(this, anchor);
-        var inputMode = menu.getMenu().add(trackpad ? R.string.direct_touch : R.string.trackpad);
+        var inputMode = menu.getMenu().add(desktop.isTrackpad() ? R.string.direct_touch : R.string.trackpad);
         inputMode.setOnMenuItemClickListener(item -> {
-            trackpad = !trackpad;
-            desktop.setTrackpad(trackpad);
+            desktop.setTrackpad(!desktop.isTrackpad());
             desktop.requestFocus();
             return true;
         });
@@ -288,13 +284,6 @@ public final class MainActivity extends Activity implements Bridge.Listener {
             anchor.post(this::showScalePopup);
             return true;
         });
-        menu.getMenu().add(R.string.show_cursor).setCheckable(true).setChecked(desktop.showsCursor())
-                .setOnMenuItemClickListener(item -> {
-                    boolean enabled = !desktop.showsCursor();
-                    desktop.setShowCursor(enabled);
-                    getPreferences(MODE_PRIVATE).edit().putBoolean(SHOW_CURSOR, enabled).apply();
-                    return true;
-                });
         menu.getMenu().add(R.string.disconnect).setOnMenuItemClickListener(item -> {
             disconnectSession();
             return true;
@@ -516,7 +505,7 @@ public final class MainActivity extends Activity implements Bridge.Listener {
     @Override
     public void onCursor(Bridge source, Bridge.Cursor cursor) {
         if (source == connection) {
-            desktop.showCursor(cursor);
+            desktop.updateCursor(cursor);
         }
     }
 
