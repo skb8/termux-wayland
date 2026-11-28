@@ -2,9 +2,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -20,13 +22,84 @@ struct xwayland {
     struct wl_event_source *ready_event;
     pid_t child;
     int ready_fd;
+    int display_lock;
     char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    struct stat socket_entry;
     bool owns_socket;
     char display[12];
     char ready_number[12];
     size_t ready_size;
     bool failed;
 };
+
+static int socket_status(const struct sockaddr_un *address, socklen_t length) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0)
+        return errno;
+
+    int status = connect(fd, (const struct sockaddr *)address, length) == 0 ? 0 : errno;
+    close(fd);
+    return status;
+}
+
+static bool abstract_socket_is_free(const char *path) {
+    struct sockaddr_un address = { .sun_family = AF_UNIX };
+    size_t length = strlen(path);
+    memcpy(address.sun_path + 1, path, length);
+    int status = socket_status(&address, offsetof(struct sockaddr_un, sun_path) + 1 + length);
+    return status == ECONNREFUSED || status == ENOENT;
+}
+
+static bool same_socket(const char *path, const struct stat *expected) {
+    struct stat current;
+    return lstat(path, &current) == 0 && S_ISSOCK(current.st_mode) &&
+           current.st_dev == expected->st_dev && current.st_ino == expected->st_ino;
+}
+
+static bool remove_stale_socket(const struct sockaddr_un *address) {
+    struct stat entry;
+    const char *path = address->sun_path;
+    // Only reclaim sockets with the private permissions used by Termux Wayland.
+    return lstat(path, &entry) == 0 && S_ISSOCK(entry.st_mode) &&
+           entry.st_uid == geteuid() && (entry.st_mode & 0777) == 0600 &&
+           socket_status(address, sizeof(*address)) == ECONNREFUSED &&
+           abstract_socket_is_free(path) && same_socket(path, &entry) && unlink(path) == 0;
+}
+
+static bool lock_display(struct xwayland *xwayland, const char *socket_path) {
+    char path[sizeof(xwayland->socket_path) + sizeof(".termux-wayland.lock")];
+    snprintf(path, sizeof(path), "%s.termux-wayland.lock", socket_path);
+    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (fd < 0) {
+        perror("Could not open the X11 display lock");
+        return false;
+    }
+
+    struct stat entry;
+    if (fstat(fd, &entry) < 0 || !S_ISREG(entry.st_mode) || entry.st_uid != geteuid()) {
+        fputs("Invalid Termux Wayland X11 display lock.\n", stderr);
+        close(fd);
+        return false;
+    }
+
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        fprintf(stderr, "Could not lock X11 display %s: %s\n", xwayland->display, strerror(errno));
+        close(fd);
+        return false;
+    }
+
+    // Keep the file in place. Unlinking a lock file lets a second process lock a different inode.
+    xwayland->display_lock = fd;
+    return true;
+}
+
+static int bind_private_socket(int listener, const struct sockaddr_un *address) {
+    mode_t previous_mask = umask(0177);
+    int result = bind(listener, (const struct sockaddr *)address, sizeof(*address));
+    int error = errno;
+    umask(previous_mask);
+    return result == 0 ? 0 : error;
+}
 
 static int create_x11_listener(struct xwayland *xwayland) {
 #ifdef __ANDROID__
@@ -57,25 +130,33 @@ static int create_x11_listener(struct xwayland *xwayland) {
         return -1;
     }
 
+    if (!lock_display(xwayland, address.sun_path))
+        return -1;
+    if (!abstract_socket_is_free(address.sun_path)) {
+        fprintf(stderr, "X11 display %s has an active or inaccessible abstract socket.\n", xwayland->display);
+        return -1;
+    }
+
     int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (listener < 0) {
         perror("Could not open an X11 socket");
         return -1;
     }
 
-    // Only processes under our Unix UID can connect to this pathname socket.
-    mode_t previous_mask = umask(0177);
-    int bound = bind(listener, (struct sockaddr *)&address, sizeof(address));
-    int bind_error = errno;
-    umask(previous_mask);
-    if (bound < 0) {
+    int bind_error = bind_private_socket(listener, &address);
+    if (bind_error == EADDRINUSE && remove_stale_socket(&address)) {
+        fprintf(stderr, "Removed stale X11 socket %s.\n", address.sun_path);
+        bind_error = bind_private_socket(listener, &address);
+    }
+    if (bind_error != 0) {
         fprintf(stderr, "Could not bind %s: %s\n", address.sun_path, strerror(bind_error));
         close(listener);
         return -1;
     }
 
     memcpy(xwayland->socket_path, address.sun_path, (size_t)path_length + 1);
-    xwayland->owns_socket = true;
+    xwayland->owns_socket = lstat(xwayland->socket_path, &xwayland->socket_entry) == 0 &&
+                            S_ISSOCK(xwayland->socket_entry.st_mode);
     if (listen(listener, 16) < 0) {
         perror("Could not listen on the X11 socket");
         close(listener);
@@ -150,6 +231,7 @@ struct xwayland *xwayland_start(struct server *server, const char *socket, unsig
 
     xwayland->server = server;
     xwayland->ready_fd = -1;
+    xwayland->display_lock = -1;
     snprintf(xwayland->display, sizeof(xwayland->display), ":%u", number);
     int listener = create_x11_listener(xwayland);
     if (listener < 0)
@@ -227,7 +309,9 @@ void xwayland_destroy(struct xwayland *xwayland) {
         kill(xwayland->child, SIGTERM);
         while (waitpid(xwayland->child, NULL, 0) < 0 && errno == EINTR) {}
     }
-    if (xwayland->owns_socket)
+    if (xwayland->owns_socket && same_socket(xwayland->socket_path, &xwayland->socket_entry))
         unlink(xwayland->socket_path);
+    if (xwayland->display_lock >= 0)
+        close(xwayland->display_lock);
     free(xwayland);
 }

@@ -186,12 +186,45 @@ def x11_frame(stream, width, height):
     raise AssertionError(f"X11 did not fill the output at {width}×{height}")
 
 
+def x11_start_must_fail(server, display, env):
+    result = subprocess.run([server, display], env=env, capture_output=True, timeout=5)
+    assert result.returncode != 0 and b"Connection code:" not in result.stdout, result
+
+
+def leave_stale_x11_socket(server, display, pathname, env):
+    pathname.parent.mkdir(mode=0o1777, exist_ok=True)
+    with pathname.open("x") as file:
+        file.write("keep")
+    try:
+        x11_start_must_fail(server, display, env)
+        assert pathname.read_text() == "keep"
+    finally:
+        pathname.unlink()
+
+    with socket.socket(socket.AF_UNIX) as abstract:
+        abstract.bind("\0" + str(pathname))
+        abstract.listen()
+        x11_start_must_fail(server, display, env)
+        assert not pathname.exists()
+
+    # A different X server need not participate in our per-display lock.
+    with socket.socket(socket.AF_UNIX) as held:
+        held.bind(str(pathname))
+        pathname.chmod(0o600)
+        held.listen()
+        inode = pathname.stat().st_ino
+        x11_start_must_fail(server, display, env)
+        assert pathname.stat().st_ino == inode
+    # The closed listener leaves a private socket on disk, just like an abrupt stop.
+
+
 def test_x11(server):
     display = ":117"
     pathname = Path("/tmp/.X11-unix/X117")
     with tempfile.TemporaryDirectory() as runtime:
         env = dict(os.environ, XDG_RUNTIME_DIR=runtime, XKB_DEFAULT_LAYOUT="us", DISPLAY=display)
         env.pop("XAUTHORITY", None)
+        leave_stale_x11_socket(server, display, pathname, env)
         with process([server, display], env) as compositor:
             info = lines(compositor, [r"Connection code: [0-9]+:[0-9a-f]{32}", f"DISPLAY={display}"])
             assert info[1] == f"DISPLAY={display}" and info[2].startswith("Connection code: ")
@@ -205,8 +238,7 @@ def test_x11(server):
                 else:
                     raise AssertionError("Xwayland also opened an abstract X11 socket")
 
-            duplicate = subprocess.run([server, display], env=env, capture_output=True, timeout=5)
-            assert duplicate.returncode != 0, "A second server took over the X11 display"
+            x11_start_must_fail(server, display, env)
             subprocess.run(["xdpyinfo"], env=env, stdout=subprocess.DEVNULL, check=True, timeout=5)
 
             port, token = next(line.split()[-1].split(":") for line in info if line.startswith("Connection code:"))
@@ -224,7 +256,7 @@ def test_x11(server):
 
         assert not pathname.exists(), "X11 socket survived server shutdown"
 
-    print("Xwayland DISPLAY-only connection, native portrait and landscape modes, and cleanup checks passed")
+    print("Xwayland native modes, stale socket recovery, live display protection, and cleanup checks passed")
 
 
 if __name__ == "__main__":
