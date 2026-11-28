@@ -117,8 +117,13 @@ def test_wayland(server, client):
 
                 with process([client], env) as wayland:
                     shape, desktop_frame = None, False
+                    seen = []
                     for _ in range(12):
-                        kind, update = packet(stream)
+                        try:
+                            kind, update = packet(stream)
+                        except TimeoutError as failure:
+                            raise AssertionError(f"Expected desktop and cursor packets, received {seen}") from failure
+                        seen.append((kind, *update[:-1], update[-1][:4].hex()))
                         if kind == 2 and update[2:6] == (4, 3, 1, 2):
                             shape = update
                         elif kind == 1:
@@ -126,7 +131,7 @@ def test_wayland(server, client):
                             desktop_frame |= (w, h) == (960, 540) and pixels[:4] == bytes.fromhex("2468b2ff")
                         if shape and desktop_frame:
                             break
-                    assert shape and desktop_frame, "Expected a desktop frame and a client cursor asset"
+                    assert shape and desktop_frame, f"Expected desktop and cursor packets, received {seen}"
                     assert shape[-1][:8] == bytes.fromhex("3020108000000000")
                     assert shape[-1][-4:] == bytes.fromhex("305090ff")
                     lines(wayland, ["keymap", "configure 960 540", "frame done"])
