@@ -20,7 +20,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwayland-dev wayland-protocols libxkbcommon-dev xkb-data xwayland x11-utils x11-xserver-utils
       - name: Build and test the compositor
-        run: WAYLAND_DEBUG=1 make test test-x11
+        run: make test test-x11
 
   apk:
     name: Android debug APK

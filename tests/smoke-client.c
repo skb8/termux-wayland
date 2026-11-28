@@ -215,7 +215,7 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
         client->shell = wl_registry_bind(registry, name, &xdg_wm_base_interface, 1);
     else if (strcmp(interface, "wl_seat") == 0) {
         client->seat = wl_registry_bind(registry, name, &wl_seat_interface, 5);
-        wl_seat_add_listener(client->seat, &seat_listener, NULL);
+        wl_seat_add_listener(client->seat, &seat_listener, client);
     }
 }
 
