@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -34,47 +35,96 @@ static int announcement_requested(int fd, uint32_t mask, void *data) {
     return 0;
 }
 
-static bool write_pairing_key(const char *path) {
-    char key[TW_TOKEN_SIZE + 1];
-    char *temporary;
-    if (!generate_token(key) || asprintf(&temporary, "%s.XXXXXX", path) < 0)
+static bool pairing_key_at(const char *directory, char key[TW_TOKEN_SIZE + 1]) {
+    if (!directory || directory[0] != '/') {
+        errno = EINVAL;
         return false;
-
-    int fd = mkstemp(temporary);
-    bool written = false;
-    if (fd >= 0) {
-        ssize_t count = write(fd, key, TW_TOKEN_SIZE);
-        written = close(fd) == 0 && count == TW_TOKEN_SIZE &&
-                  (link(temporary, path) == 0 || errno == EEXIST);
-        unlink(temporary);
     }
-    free(temporary);
-    return written;
-}
 
-static bool read_pairing_key(char key[TW_TOKEN_SIZE + 1]) {
-    const char *home = getenv("HOME");
     char *path;
-    if (!home || home[0] != '/' || asprintf(&path, "%s/.termux-wayland-pairing", home) < 0)
+    if (asprintf(&path, "%s/.termux-wayland-pairing", directory) < 0)
         return false;
 
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0 && errno == ENOENT && write_pairing_key(path))
-        fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
     free(path);
     if (fd < 0)
         return false;
 
+    bool valid = false;
     struct stat entry;
-    bool valid = fstat(fd, &entry) == 0 && S_ISREG(entry.st_mode) && entry.st_uid == geteuid() &&
-                 (entry.st_mode & 077) == 0 && entry.st_size == TW_TOKEN_SIZE &&
-                 read(fd, key, TW_TOKEN_SIZE) == TW_TOKEN_SIZE;
-    close(fd);
-    if (!valid)
+    int locked;
+    do {
+        locked = flock(fd, LOCK_EX);
+    } while (locked < 0 && errno == EINTR);
+    if (locked < 0 || fstat(fd, &entry) < 0)
+        goto finish;
+    if (!S_ISREG(entry.st_mode) || entry.st_uid != geteuid() || (entry.st_mode & 077)) {
+        errno = EACCES;
+        goto finish;
+    }
+
+    if (entry.st_size == 0) {
+        if (generate_token(key)) {
+            ssize_t count = write(fd, key, TW_TOKEN_SIZE);
+            valid = count == TW_TOKEN_SIZE;
+            if (count >= 0 && !valid)
+                errno = EIO;
+        }
+    } else if (entry.st_size == TW_TOKEN_SIZE) {
+        ssize_t count = read(fd, key, TW_TOKEN_SIZE);
+        if (count == TW_TOKEN_SIZE) {
+            key[TW_TOKEN_SIZE] = '\0';
+            valid = strspn(key, "0123456789abcdef") == TW_TOKEN_SIZE;
+            if (!valid)
+                errno = EINVAL;
+        } else if (count >= 0) {
+            errno = EIO;
+        }
+    } else {
+        errno = EINVAL;
+    }
+
+finish:
+    if (!valid) {
+        int failure = errno;
+        close(fd);
+        errno = failure;
+        return false;
+    }
+    return close(fd) == 0;
+}
+
+static bool read_pairing_key(const char *prefix, char key[TW_TOKEN_SIZE + 1]) {
+    if (pairing_key_at(getenv("HOME"), key))
+        return true;
+
+    char *directory;
+    if (asprintf(&directory, "%s/var", prefix) < 0)
+        return false;
+    bool available = pairing_key_at(directory, key);
+    free(directory);
+    return available;
+}
+
+static bool send_announcement(const char *am, const char *user, const char *endpoint,
+                              const char *pairing, const char *proof) {
+    pid_t child = fork();
+    if (child == 0) {
+        execl(am, am, "broadcast", "--user", user, "--include-stopped-packages",
+              "-n", SESSION_RECEIVER, "-a", SESSION_ACTION,
+              "--es", "endpoint", endpoint, "--es", "pairing", pairing,
+              "--es", "proof", proof, (char *)NULL);
+        _exit(EXIT_FAILURE);
+    }
+    if (child < 0)
         return false;
 
-    key[TW_TOKEN_SIZE] = '\0';
-    return strspn(key, "0123456789abcdef") == TW_TOKEN_SIZE;
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    return waited > 0 && WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS;
 }
 #endif
 
@@ -129,23 +179,33 @@ void android_stop_watching(struct android_discovery *discovery) {
 
 void android_announce_session(const char *endpoint, const char *proof) {
 #ifdef __ANDROID__
-    char pairing[TW_TOKEN_SIZE + 1];
     const char *prefix = getenv("PREFIX");
-    if (!prefix || prefix[0] != '/')
-        return;
-
-    char *am;
-    if (asprintf(&am, "%s/bin/am", prefix) < 0)
-        return;
-    if (access(am, X_OK) != 0 || !read_pairing_key(pairing)) {
-        fputs("Automatic connection is unavailable. Use the connection code.\n", stderr);
-        free(am);
+    if (!prefix || prefix[0] != '/') {
+        fputs("Automatic connection needs the Termux PREFIX environment variable.\n", stderr);
         return;
     }
 
+    char *am;
+    char *termux_am;
+    if (asprintf(&am, "%s/bin/am", prefix) < 0)
+        return;
+    if (asprintf(&termux_am, "%s/bin/termux-am", prefix) < 0) {
+        free(am);
+        return;
+    }
+    bool has_am = access(am, X_OK) == 0;
+    bool has_termux_am = access(termux_am, X_OK) == 0;
+    if (!has_am && !has_termux_am) {
+        fputs("Automatic connection needs am or termux-am. Run pkg install termux-am.\n", stderr);
+        goto finish;
+    }
     const char *user = getenv("TERMUX__USER_ID");
-    if (!user || !*user || user[strspn(user, "0123456789")])
-        user = "0";
+    char user_number[16];
+    if (!user || !*user || user[strspn(user, "0123456789")]) {
+        // Android user profiles are allocated UIDs in blocks of 100,000.
+        snprintf(user_number, sizeof(user_number), "%u", (unsigned int)getuid() / 100000);
+        user = user_number;
+    }
 
     pid_t child = fork();
     if (child == 0) {
@@ -164,12 +224,20 @@ void android_announce_session(const char *endpoint, const char *proof) {
             if (output != STDOUT_FILENO)
                 close(output);
         }
-        execl(am, am, "broadcast", "--user", user, "--include-stopped-packages",
-              "-n", SESSION_RECEIVER, "-a", SESSION_ACTION,
-              "--es", "endpoint", endpoint, "--es", "pairing", pairing,
-              "--es", "proof", proof, (char *)NULL);
-        perror("Could not run Termux am");
-        _exit(EXIT_FAILURE);
+        char pairing[TW_TOKEN_SIZE + 1];
+        if (!read_pairing_key(prefix, pairing)) {
+            fprintf(stderr, "Could not open the Termux Wayland pairing key: %s. Use the connection code.\n",
+                    strerror(errno));
+            _exit(EXIT_FAILURE);
+        }
+
+        bool sent = has_am && send_announcement(am, user, endpoint, pairing, proof);
+        if (!sent && has_termux_am)
+            sent = send_announcement(termux_am, user, endpoint, pairing, proof);
+        if (!sent)
+            fputs("Could not announce the session with am or termux-am. Use the connection code.\n",
+                  stderr);
+        _exit(sent ? EXIT_SUCCESS : EXIT_FAILURE);
     }
 
     if (child > 0) {
@@ -183,6 +251,8 @@ void android_announce_session(const char *endpoint, const char *proof) {
     } else {
         fputs("Could not announce the session to Android. Use the connection code.\n", stderr);
     }
+finish:
+    free(termux_am);
     free(am);
 #else
     (void)endpoint;

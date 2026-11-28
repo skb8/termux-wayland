@@ -21,6 +21,10 @@ import android.view.inputmethod.InputConnection;
 import java.nio.ByteBuffer;
 
 final class DesktopView extends View {
+    static final int DEFAULT_SCALE = 100;
+    private static final int MAX_SCALE = 200;
+    private static final int MIN_DESKTOP_WIDTH = 320;
+    private static final int MIN_DESKTOP_HEIGHT = 200;
     private static final int LEFT_BUTTON = 272;
     private static final int RIGHT_BUTTON = 273;
     private static final int MIDDLE_BUTTON = 274;
@@ -45,6 +49,13 @@ final class DesktopView extends View {
     private float pointerX = 0.5f;
     private float pointerY = 0.5f;
     private int requestedWidth, requestedHeight;
+    private int desktopScale = DEFAULT_SCALE;
+    private boolean scaleUpdatePending;
+
+    private final Runnable scaleUpdate = () -> {
+        scaleUpdatePending = false;
+        updateResolution();
+    };
 
     private final Runnable longPress = () -> {
         if (trackpad && gesture && !multiple && !moved) {
@@ -52,7 +63,6 @@ final class DesktopView extends View {
             sendButton(LEFT_BUTTON, true);
         }
     };
-
 
     DesktopView(Context context) {
         super(context);
@@ -77,7 +87,7 @@ final class DesktopView extends View {
         bitmap = null;
         viewport.setEmpty();
         resetGesture();
-        updateResolution();
+        finishScaleChange();
         invalidate();
     }
 
@@ -111,14 +121,48 @@ final class DesktopView extends View {
         }
     }
 
+    int desktopScale() {
+        return desktopScale;
+    }
+
+    int maxDesktopScale() {
+        if (getWidth() == 0 || getHeight() == 0) {
+            return MAX_SCALE;
+        }
+        float fitted = Math.min(1f, maxResolutionFactor());
+        return Math.max(DEFAULT_SCALE, Math.min(MAX_SCALE,
+                Math.round(DEFAULT_SCALE * fitted / minResolutionFactor())));
+    }
+
+    void setDesktopScale(int percentage) {
+        desktopScale = Math.max(DEFAULT_SCALE, Math.min(MAX_SCALE, percentage));
+        if (bridge != null && !scaleUpdatePending) {
+            scaleUpdatePending = postDelayed(scaleUpdate, 64);
+        }
+    }
+
+    void finishScaleChange() {
+        removeCallbacks(scaleUpdate);
+        scaleUpdate.run();
+    }
+
+    private float maxResolutionFactor() {
+        return Math.min((float) Bridge.MAX_WIDTH / getWidth(), (float) Bridge.MAX_HEIGHT / getHeight());
+    }
+
+    private float minResolutionFactor() {
+        return Math.max((float) MIN_DESKTOP_WIDTH / getWidth(), (float) MIN_DESKTOP_HEIGHT / getHeight());
+    }
+
     private void updateResolution() {
         if (bridge == null || getWidth() == 0 || getHeight() == 0) {
             return;
         }
-        float factor = Math.min(1f, Math.min((float) Bridge.MAX_WIDTH / getWidth(),
-                                            (float) Bridge.MAX_HEIGHT / getHeight()));
-        int width = Math.max(160, Math.round(getWidth() * factor));
-        int height = Math.max(120, Math.round(getHeight() * factor));
+        float ceiling = maxResolutionFactor();
+        float scaled = Math.min(1f, ceiling) * DEFAULT_SCALE / desktopScale;
+        float factor = Math.min(ceiling, Math.max(scaled, minResolutionFactor()));
+        int width = Math.max(MIN_DESKTOP_WIDTH, Math.round(getWidth() * factor));
+        int height = Math.max(MIN_DESKTOP_HEIGHT, Math.round(getHeight() * factor));
         if (width != requestedWidth || height != requestedHeight) {
             requestedWidth = width;
             requestedHeight = height;

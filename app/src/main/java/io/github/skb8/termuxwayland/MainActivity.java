@@ -25,6 +25,8 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
+import android.widget.PopupWindow;
+import android.widget.SeekBar;
 import android.widget.TextView;
 
 public final class MainActivity extends Activity implements Bridge.Listener {
@@ -32,6 +34,7 @@ public final class MainActivity extends Activity implements Bridge.Listener {
     private static final int PANEL = Color.rgb(29, 42, 45);
     private static final int FOREGROUND = Color.rgb(237, 247, 245);
     private static final int SECONDARY = Color.rgb(166, 186, 184);
+    private static final String DESKTOP_SCALE = "desktop_scale";
     private static final int ACCENT = Color.rgb(164, 235, 203);
 
     private DesktopView desktop;
@@ -44,6 +47,7 @@ public final class MainActivity extends Activity implements Bridge.Listener {
     private boolean immersive;
     private SharedPreferences pairingPreferences;
     private AlertDialog pairingDialog;
+    private PopupWindow scalePopup;
     private SessionReceiver.Offer lastOffer, activeOffer;
     private boolean started;
     private final Runnable requestAnnouncement = () -> {
@@ -155,6 +159,7 @@ public final class MainActivity extends Activity implements Bridge.Listener {
         layout.setOrientation(LinearLayout.VERTICAL);
 
         desktop = new DesktopView(this);
+        desktop.setDesktopScale(getPreferences(MODE_PRIVATE).getInt(DESKTOP_SCALE, DesktopView.DEFAULT_SCALE));
         layout.addView(desktop, new LinearLayout.LayoutParams(-1, 0, 1));
 
         var keyBar = new LinearLayout(this);
@@ -276,11 +281,70 @@ public final class MainActivity extends Activity implements Bridge.Listener {
             setFullscreenMode(!immersive);
             return true;
         });
+        menu.getMenu().add(R.string.desktop_scale).setOnMenuItemClickListener(item -> {
+            anchor.post(() -> showScalePopup(anchor));
+            return true;
+        });
         menu.getMenu().add(R.string.disconnect).setOnMenuItemClickListener(item -> {
             disconnectSession();
             return true;
         });
         menu.show();
+    }
+
+    private void showScalePopup(View anchor) {
+        if (scalePopup != null || connection == null || session.getVisibility() != View.VISIBLE) {
+            return;
+        }
+
+        var content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(12), dp(8), dp(12), dp(8));
+        content.setBackground(panel(0xb81d2a2d));
+
+        int maximum = desktop.maxDesktopScale();
+        int initial = Math.min(desktop.desktopScale(), maximum);
+        var value = label(0, 14, FOREGROUND);
+        value.setText(getString(R.string.desktop_scale_value, initial));
+        content.addView(value);
+
+        var slider = new SeekBar(this);
+        slider.setContentDescription(getString(R.string.desktop_scale));
+        slider.setMin(DesktopView.DEFAULT_SCALE);
+        slider.setMax(maximum);
+        slider.setProgress(initial);
+        slider.setEnabled(maximum > DesktopView.DEFAULT_SCALE);
+        content.addView(slider, new LinearLayout.LayoutParams(-1, dp(40)));
+
+        scalePopup = new PopupWindow(content, Math.min(dp(320), session.getWidth() - dp(16)), -2, true);
+        scalePopup.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        scalePopup.setOutsideTouchable(true);
+        scalePopup.setInputMethodMode(PopupWindow.INPUT_METHOD_NOT_NEEDED);
+        scalePopup.setElevation(dp(4));
+
+        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar view, int percentage, boolean fromUser) {
+                value.setText(getString(R.string.desktop_scale_value, percentage));
+                if (fromUser) {
+                    desktop.setDesktopScale(percentage);
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar view) {}
+
+            @Override
+            public void onStopTrackingTouch(SeekBar view) {
+                desktop.finishScaleChange();
+            }
+        });
+        scalePopup.setOnDismissListener(() -> {
+            scalePopup = null;
+            desktop.finishScaleChange();
+            getPreferences(MODE_PRIVATE).edit().putInt(DESKTOP_SCALE, desktop.desktopScale()).apply();
+        });
+        scalePopup.showAsDropDown(anchor, -dp(8), -anchor.getHeight(), Gravity.END);
     }
 
     private Button button(String name, View.OnClickListener click) {
@@ -342,6 +406,9 @@ public final class MainActivity extends Activity implements Bridge.Listener {
     protected void onStop() {
         started = false;
         setup.removeCallbacks(requestAnnouncement);
+        if (scalePopup != null) {
+            scalePopup.dismiss();
+        }
         pairingPreferences.unregisterOnSharedPreferenceChangeListener(offerListener);
         if (pairingDialog != null) {
             pairingDialog.dismiss();
@@ -460,6 +527,9 @@ public final class MainActivity extends Activity implements Bridge.Listener {
             connection = null;
         }
         activeOffer = null;
+        if (scalePopup != null) {
+            scalePopup.dismiss();
+        }
         setFullscreenMode(false);
         desktop.connect(null);
         session.setVisibility(View.GONE);
