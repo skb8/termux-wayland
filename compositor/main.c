@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 #include <wayland-server-protocol.h>
 
 #include "server.h"
@@ -77,6 +78,14 @@ static int stop(int signal_number, void *data) {
     return 0;
 }
 
+static int parent_input(int fd, uint32_t mask, void *data) {
+    char buffer[32];
+    if ((mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) ||
+        ((mask & WL_EVENT_READABLE) && read(fd, buffer, sizeof(buffer)) == 0))
+        wl_display_terminate(data);
+    return 0;
+}
+
 static bool prepare_runtime_directory(void) {
     const char *runtime = getenv("XDG_RUNTIME_DIR");
     const char *prefix = getenv("PREFIX");
@@ -116,7 +125,9 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
-    struct server server = { .width = 960, .height = 540 };
+    const char *embedded = getenv("TERMUX_WAYLAND_EMBEDDED");
+    struct server server = { .width = 960, .height = 540,
+                             .embedded = embedded && strcmp(embedded, "1") == 0 };
     wl_list_init(&server.surfaces);
     wl_list_init(&server.output_resources);
     server.display = wl_display_create();
@@ -127,10 +138,12 @@ int main(int argc, char **argv) {
     server.repaint_timer = wl_event_loop_add_timer(server.loop, paint_timer, &server);
     struct wl_event_source *interrupt = wl_event_loop_add_signal(server.loop, SIGINT, stop, server.display);
     struct wl_event_source *terminate = wl_event_loop_add_signal(server.loop, SIGTERM, stop, server.display);
+    struct wl_event_source *parent = server.embedded ?
+        wl_event_loop_add_fd(server.loop, STDIN_FILENO, WL_EVENT_READABLE, parent_input, server.display) : NULL;
     const char *socket = wl_display_add_socket_auto(server.display);
     struct xwayland *xwayland = NULL;
     int status = EXIT_FAILURE;
-    if (!interrupt || !terminate || !server.repaint_timer) {
+    if (!interrupt || !terminate || !server.repaint_timer || (server.embedded && !parent)) {
         perror("Could not initialize Wayland timers and signals");
         goto finish;
     }
@@ -177,6 +190,8 @@ finish:
         wl_event_source_remove(interrupt);
     if (terminate)
         wl_event_source_remove(terminate);
+    if (parent)
+        wl_event_source_remove(parent);
     if (server.repaint_timer)
         wl_event_source_remove(server.repaint_timer);
     server.repaint_timer = NULL;

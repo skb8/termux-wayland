@@ -13,14 +13,16 @@ from pathlib import Path
 
 
 @contextmanager
-def process(command, env):
-    child = subprocess.Popen(command, stdout=subprocess.PIPE, env=env)
+def process(command, env, stdin=None):
+    child = subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE, env=env)
     try:
         yield child
     finally:
         child.terminate()
         child.wait(timeout=5)
         child.stdout.close()
+        if child.stdin is not None:
+            child.stdin.close()
 
 
 def lines(child, wanted):
@@ -101,6 +103,32 @@ def output_limits(stream):
 
 def send(peer, *events):
     peer.sendall(b"".join(struct.pack("!Iiii", *event) for event in events))
+
+
+def test_embedded(server):
+    with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+        common = dict(os.environ, TERMUX_WAYLAND_EMBEDDED="1", XKB_DEFAULT_LAYOUT="us")
+        wanted = [r"WAYLAND_DISPLAY=wayland-0", r"Server proof: [0-9a-f]{32}",
+                  r"Connection code: \d+:[0-9a-f]{32}"]
+        with process([server], dict(common, XDG_RUNTIME_DIR=first), stdin=subprocess.PIPE) as left, \
+             process([server], dict(common, XDG_RUNTIME_DIR=second), stdin=subprocess.PIPE) as right:
+            for child in (left, right):
+                output = lines(child, wanted)
+                proof = next(line.split(": ", 1)[1] for line in output if line.startswith("Server proof: "))
+                port, token = next(line.split(": ", 1)[1] for line in output
+                                   if line.startswith("Connection code: ")).split(":")
+                with connect(int(port), token.encode(), automatic=True) as peer, peer.makefile("rb") as stream:
+                    assert stream.read(len(proof)) == proof.encode()
+                    assert frame(stream)[:2] == (960, 540)
+
+            left.stdin.close()
+            assert left.wait(timeout=5) == 0
+            assert not (Path(first) / "wayland-0").exists()
+            assert right.poll() is None
+            assert (Path(second) / "wayland-0").is_socket()
+            right.stdin.close()
+            assert right.wait(timeout=5) == 0
+    print("Embedded display authentication, isolation, and parent lifetime checks passed")
 
 
 def test_wayland(server, client):
@@ -269,5 +297,6 @@ if __name__ == "__main__":
         test_x11(args.server)
     elif args.client:
         test_wayland(args.server, args.client)
+        test_embedded(args.server)
     else:
         parser.error("a Wayland client is required without --x11")

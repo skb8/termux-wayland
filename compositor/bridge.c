@@ -230,7 +230,8 @@ struct bridge *bridge_create(struct server *server) {
         goto failure;
 
     bridge->port = ntohs(address.sin_port);
-    bridge->discovery = android_watch_sessions(server->loop, bridge);
+    if (!server->embedded)
+        bridge->discovery = android_watch_sessions(server->loop, bridge);
     return bridge;
 
 failure:
@@ -240,6 +241,8 @@ failure:
 
 void bridge_publish(struct bridge *bridge) {
     bridge->published = true;
+    if (bridge->server->embedded)
+        printf("Server proof: %s\n", bridge->server_proof);
     printf("Connection code: %u:%s\n", bridge->port, bridge->token);
     fflush(stdout);
     bridge_announce_session(bridge);
@@ -247,7 +250,8 @@ void bridge_publish(struct bridge *bridge) {
 
 void bridge_announce_session(struct bridge *bridge) {
     uint32_t now = monotonic_ms();
-    if (!bridge->published || bridge->authenticated || (bridge->announced && now - bridge->last_announcement < 1000))
+    if (bridge->server->embedded || !bridge->published || bridge->authenticated ||
+        (bridge->announced && now - bridge->last_announcement < 1000))
         return;
 
     bridge->announced = true;

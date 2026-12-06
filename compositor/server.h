@@ -23,6 +23,7 @@ struct server {
     struct bridge *bridge;
     int width;
     int height;
+    bool embedded;
     bool dirty;
     bool repaint_scheduled;
 };

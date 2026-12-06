@@ -17,6 +17,14 @@ make
 make install PREFIX="$PREFIX"
 ```
 
+## Вкладки в форке Termux
+
+В [форке skb8/termux-app](https://github.com/skb8/termux-app) на Android 8.0 и новее установите композитор командой `make install PREFIX="$PREFIX"`, затем выберите **+ → New Wayland display**. Интерфейс дисплея открывается в Termux, для работы достаточно установленного исполняемого файла композитора. Termux запускает отдельный сервер для каждой вкладки и автоматически включает Xwayland, если он установлен.
+
+Когда дисплей готов, **⋮ → New terminal for this display** открывает оболочку с `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR` и, при наличии Xwayland, `DISPLAY`. Для уже открытой оболочки команда **Copy export command** копирует соответствующий `export`.
+
+**⋮ → Open in another window** переносит вкладку в отдельную задачу Android. **Move to main window** возвращает вкладку. Сервер продолжает работать при переключении и переносе вкладок. **Close** завершает сервер дисплея.
+
 ## X11-приложения
 
 Установите Xwayland и нужные приложения. Для рабочего стола Xfce:
