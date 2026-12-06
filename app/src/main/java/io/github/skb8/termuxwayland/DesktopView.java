@@ -9,6 +9,7 @@ import android.graphics.Path;
 import android.graphics.RectF;
 import android.os.SystemClock;
 import android.text.InputType;
+import android.util.LongSparseArray;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -32,6 +33,7 @@ final class DesktopView extends View {
     private static final int BACK_BUTTON = 275;
     private static final int FORWARD_BUTTON = 276;
 
+    private final LongSparseArray<Integer> unicodeKeys = new LongSparseArray<>();
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final RectF viewport = new RectF();
     private final Path arrow = new Path();
@@ -86,6 +88,7 @@ final class DesktopView extends View {
     }
 
     void connect(Bridge connection) {
+        unicodeKeys.clear();
         bridge = connection;
         outputLimits = null;
         requestedWidth = requestedHeight = 0;
@@ -152,6 +155,7 @@ final class DesktopView extends View {
     }
 
     void resetInput() {
+        unicodeKeys.clear();
         resetGesture();
         send(Bridge.RESET_INPUT, 0, 0, 0);
     }
@@ -504,6 +508,8 @@ final class DesktopView extends View {
             int key = Keyboard.textKey(codePoint);
             if (key != 0) {
                 send(Bridge.TEXT_KEY, Math.abs(key), key < 0 ? 1 : 0, 0);
+            } else if (codePoint >= 0xa0) {
+                send(Bridge.TEXT_UNICODE, codePoint, 0, 0);
             }
         });
     }
@@ -515,6 +521,31 @@ final class DesktopView extends View {
             androidKey == KeyEvent.KEYCODE_VOLUME_UP || androidKey == KeyEvent.KEYCODE_VOLUME_DOWN ||
             androidKey == KeyEvent.KEYCODE_VOLUME_MUTE || androidKey == KeyEvent.KEYCODE_POWER) {
             return super.dispatchKeyEvent(event);
+        }
+
+        if (event.getAction() == KeyEvent.ACTION_MULTIPLE && event.getCharacters() != null) {
+            sendText(event.getCharacters());
+            return true;
+        }
+
+        long keyId = ((long) event.getDeviceId() << 32) | androidKey;
+        Integer unicode = unicodeKeys.get(keyId);
+        if (unicode != null) {
+            if (event.getAction() == KeyEvent.ACTION_UP) {
+                unicodeKeys.remove(keyId);
+            } else if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                send(Bridge.TEXT_UNICODE, unicode, 0, 0);
+            }
+            return true;
+        }
+        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 &&
+                !event.isCtrlPressed() && !event.isMetaPressed()) {
+            int codePoint = event.getUnicodeChar();
+            if (codePoint >= 0xa0 && Character.isValidCodePoint(codePoint)) {
+                unicodeKeys.put(keyId, codePoint);
+                send(Bridge.TEXT_UNICODE, codePoint, 0, 0);
+                return true;
+            }
         }
 
         int key = Keyboard.evdev(event);
@@ -536,8 +567,7 @@ final class DesktopView extends View {
 
     @Override
     public InputConnection onCreateInputConnection(EditorInfo info) {
-        info.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS |
-                         InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
+        info.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE;
         info.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_ACTION_NONE |
                           EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
         return new BaseInputConnection(this, false) {

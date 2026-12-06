@@ -47,3 +47,23 @@ jobs:
           name: termux-wayland-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+  android-server:
+    name: Android compositor bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev wayland-protocols patchelf
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865"
+      - name: Build all Android ABIs
+        run: |
+          python3 scripts/build-android-server.py --ndk "$ANDROID_HOME/ndk/29.0.14206865" --output build/android-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: termux-wayland-server
+          path: build/android-server/
+          if-no-files-found: error

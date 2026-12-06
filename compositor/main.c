@@ -140,7 +140,15 @@ int main(int argc, char **argv) {
     struct wl_event_source *terminate = wl_event_loop_add_signal(server.loop, SIGTERM, stop, server.display);
     struct wl_event_source *parent = server.embedded ?
         wl_event_loop_add_fd(server.loop, STDIN_FILENO, WL_EVENT_READABLE, parent_input, server.display) : NULL;
-    const char *socket = wl_display_add_socket_auto(server.display);
+    const char *requested_socket = server.embedded ? getenv("TERMUX_WAYLAND_SOCKET") : NULL;
+    const char *socket = NULL;
+    if (!requested_socket) {
+        socket = wl_display_add_socket_auto(server.display);
+    } else if (strncmp(requested_socket, "wayland-", 8) == 0 &&
+               requested_socket[8] && strspn(requested_socket + 8, "0123456789") == strlen(requested_socket + 8) &&
+               wl_display_add_socket(server.display, requested_socket) == 0) {
+        socket = requested_socket;
+    }
     struct xwayland *xwayland = NULL;
     int status = EXIT_FAILURE;
     if (!interrupt || !terminate || !server.repaint_timer || (server.embedded && !parent)) {

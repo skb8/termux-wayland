@@ -9,7 +9,12 @@
 
 #include "server.h"
 
-enum { KEY_COUNT = 768, BUTTON_LEFT = 272, BUTTON_COUNT = 8, TOUCH_COUNT = 32 };
+enum { KEY_COUNT = 768, BUTTON_LEFT = 272, BUTTON_COUNT = 8, TOUCH_COUNT = 32, TEXT_KEYS = 16 };
+
+struct text_key_slot {
+    xkb_keycode_t code;
+    xkb_keysym_t symbol;
+};
 
 struct seat {
     struct server *server;
@@ -23,6 +28,10 @@ struct seat {
     struct wl_list pointers;
     struct wl_list touches;
     struct xkb_state *xkb;
+    char *base_keymap;
+    const char *symbols_end;
+    struct text_key_slot text_keys[TEXT_KEYS];
+    size_t text_key_count, next_text_key;
     FILE *keymap;
     size_t keymap_size;
     bool keys[KEY_COUNT];
@@ -80,18 +89,23 @@ static void pointer_enter(struct seat *seat, struct wl_resource *resource) {
     pointer_frame(resource);
 }
 
-static void key(struct seat *seat, int code, bool down) {
-    if (code <= 0 || code >= KEY_COUNT || seat->keys[code] == down)
-        return;
-
-    seat->keys[code] = down;
+static uint32_t send_key(struct seat *seat, uint32_t code, bool down) {
     uint32_t sequence = serial(seat);
     uint32_t time = monotonic_ms();
     struct wl_resource *resource;
     wl_resource_for_each(resource, &seat->keyboards) {
         if (focused_resource(seat, resource))
-            wl_keyboard_send_key(resource, sequence, time, (uint32_t)code, down);
+            wl_keyboard_send_key(resource, sequence, time, code, down);
     }
+    return sequence;
+}
+
+static void key(struct seat *seat, int code, bool down) {
+    if (code <= 0 || code >= KEY_COUNT || seat->keys[code] == down)
+        return;
+
+    seat->keys[code] = down;
+    uint32_t sequence = send_key(seat, (uint32_t)code, down);
 
     xkb_state_update_key(seat->xkb, code + 8, down ? XKB_KEY_DOWN : XKB_KEY_UP);
     uint32_t depressed = xkb_state_serialize_mods(seat->xkb, XKB_STATE_MODS_DEPRESSED);
@@ -106,6 +120,7 @@ static void key(struct seat *seat, int code, bool down) {
     seat->modifiers.latched = latched;
     seat->modifiers.locked = locked;
     seat->modifiers.group = group;
+    struct wl_resource *resource;
     wl_resource_for_each(resource, &seat->keyboards) {
         if (focused_resource(seat, resource))
             send_modifiers(seat, resource, sequence);
@@ -297,6 +312,47 @@ static void text_key(struct seat *seat, int code, bool shift) {
         key(seat, LEFT_SHIFT, false);
 }
 
+static bool write_keymap(struct seat *seat);
+
+static void unicode_text(struct seat *seat, int codepoint) {
+    if (!seat->focus || codepoint < 0x20 || (codepoint >= 0x7f && codepoint <= 0x9f) ||
+        (codepoint >= 0xd800 && codepoint <= 0xdfff) || codepoint > 0x10ffff ||
+        seat->text_key_count == 0)
+        return;
+
+    xkb_keysym_t symbol = xkb_utf32_to_keysym((uint32_t)codepoint);
+    if (symbol == XKB_KEY_NoSymbol)
+        return;
+
+    size_t slot = 0;
+    while (slot < seat->text_key_count && seat->text_keys[slot].symbol != symbol)
+        ++slot;
+    if (slot == seat->text_key_count) {
+        slot = seat->next_text_key;
+        xkb_keysym_t previous = seat->text_keys[slot].symbol;
+        seat->text_keys[slot].symbol = symbol;
+        if (!write_keymap(seat)) {
+            seat->text_keys[slot].symbol = previous;
+            return;
+        }
+        seat->next_text_key = (slot + 1) % seat->text_key_count;
+
+        uint32_t sequence = serial(seat);
+        struct wl_resource *resource;
+        wl_resource_for_each(resource, &seat->keyboards) {
+            wl_keyboard_send_keymap(resource, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fileno(seat->keymap),
+                                    (uint32_t)seat->keymap_size);
+            if (focused_resource(seat, resource))
+                send_modifiers(seat, resource, sequence);
+        }
+    }
+
+    // XKB keycodes are offset by eight from the Wayland keyboard event.
+    uint32_t keycode = seat->text_keys[slot].code - 8;
+    send_key(seat, keycode, true);
+    send_key(seat, keycode, false);
+}
+
 void seat_input(struct seat *seat, uint32_t type, int a, int b, int c) {
     switch (type) {
     case TW_POINTER_MOVE: pointer_move(seat, a, b); break;
@@ -309,6 +365,7 @@ void seat_input(struct seat *seat, uint32_t type, int a, int b, int c) {
     case TW_KEY: key(seat, a, b != 0); break;
     case TW_RESET_INPUT: reset_input(seat); break;
     case TW_TEXT_KEY: text_key(seat, a, b != 0); break;
+    case TW_TEXT_UNICODE: unicode_text(seat, a); break;
     }
 }
 
@@ -447,6 +504,37 @@ static FILE *create_keymap_file(void) {
     return file;
 }
 
+static bool write_keymap(struct seat *seat) {
+    FILE *file = create_keymap_file();
+    if (!file)
+        return false;
+
+    bool ok = fwrite(seat->base_keymap, 1, seat->symbols_end - seat->base_keymap, file) ==
+              (size_t)(seat->symbols_end - seat->base_keymap);
+    struct xkb_keymap *map = xkb_state_get_keymap(seat->xkb);
+    for (size_t i = 0; ok && i < seat->text_key_count; ++i) {
+        const struct text_key_slot *slot = &seat->text_keys[i];
+        if (slot->symbol != XKB_KEY_NoSymbol) {
+            ok = fprintf(file, "\n\treplace key <%s> { type=\"ONE_LEVEL\", [ 0x%08x ] };",
+                         xkb_keymap_key_get_name(map, slot->code), slot->symbol) >= 0;
+        }
+    }
+    if (!ok || fputs(seat->symbols_end, file) == EOF || fputc(0, file) == EOF || fflush(file) != 0) {
+        fclose(file);
+        return false;
+    }
+    long size = ftell(file);
+    if (size <= 0 || (unsigned long)size > UINT32_MAX) {
+        fclose(file);
+        return false;
+    }
+    if (seat->keymap)
+        fclose(seat->keymap);
+    seat->keymap = file;
+    seat->keymap_size = (size_t)size;
+    return true;
+}
+
 struct seat *seat_create(struct server *server) {
     struct seat *seat = calloc(1, sizeof(*seat));
     if (!seat)
@@ -460,28 +548,27 @@ struct seat *seat_create(struct server *server) {
     wl_list_init(&seat->touches);
     struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     struct xkb_keymap *map = context ? xkb_keymap_new_from_names(context, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS) : NULL;
-    char *keymap = NULL;
     if (map) {
         seat->xkb = xkb_state_new(map);
-        keymap = xkb_keymap_get_as_string(map, XKB_KEYMAP_FORMAT_TEXT_V1);
+        seat->base_keymap = xkb_keymap_get_as_string(map, XKB_KEYMAP_FORMAT_TEXT_V1);
+        // Keep the synthetic keycodes within the X11 range so Xwayland can forward them too.
+        for (xkb_keycode_t code = 255; code >= 9 && seat->text_key_count < TEXT_KEYS; --code) {
+            if (xkb_keymap_key_get_name(map, code) && xkb_keymap_num_layouts_for_key(map, code) == 0)
+                seat->text_keys[seat->text_key_count++].code = code;
+        }
         xkb_keymap_unref(map);
     }
     xkb_context_unref(context);
-    seat->keymap = create_keymap_file();
-    if (!seat->xkb || !keymap || !seat->keymap)
-        goto failure;
 
-    seat->keymap_size = strlen(keymap) + 1;
-    if (fwrite(keymap, 1, seat->keymap_size, seat->keymap) != seat->keymap_size ||
-        fflush(seat->keymap) != 0 ||
+    const char *symbols = seat->base_keymap ? strstr(seat->base_keymap, "\nxkb_symbols ") : NULL;
+    seat->symbols_end = symbols ? strstr(symbols, "\n};") : NULL;
+    if (!seat->xkb || !seat->symbols_end || !write_keymap(seat) ||
         !wl_global_create(server->display, &wl_seat_interface, 5, seat, bind_seat))
         goto failure;
 
-    free(keymap);
     return seat;
 
 failure:
-    free(keymap);
     seat_destroy(seat);
     return NULL;
 }
@@ -492,6 +579,7 @@ void seat_destroy(struct seat *seat) {
 
     if (seat->keymap)
         fclose(seat->keymap);
+    free(seat->base_keymap);
     xkb_state_unref(seat->xkb);
     free(seat);
 }

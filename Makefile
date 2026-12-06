@@ -32,8 +32,8 @@ $(BUILD)/termux-wayland: $(SERVER_SOURCES) $(SERVER_HEADERS) $(BUILD)/xdg-shell-
 
 $(BUILD)/smoke-client: tests/smoke-client.c $(BUILD)/xdg-shell-client.h $(BUILD)/xdg-shell.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -Wno-unused-parameter -I$(BUILD) \
-		$$($(PKG_CONFIG) --cflags wayland-client) $< $(BUILD)/xdg-shell.c \
-		$(LDFLAGS) $$($(PKG_CONFIG) --libs wayland-client) -o $@
+		$$($(PKG_CONFIG) --cflags wayland-client xkbcommon) $< $(BUILD)/xdg-shell.c \
+		$(LDFLAGS) $$($(PKG_CONFIG) --libs wayland-client xkbcommon) -o $@
 
 test: $(BUILD)/termux-wayland $(BUILD)/smoke-client
 	python3 tests/smoke.py $(BUILD)/termux-wayland $(BUILD)/smoke-client

@@ -6,6 +6,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <wayland-client.h>
+#include <xkbcommon/xkbcommon.h>
 
 #include "xdg-shell-client.h"
 
@@ -102,9 +103,25 @@ static const struct xdg_toplevel_listener toplevel_listener = {
     .close = toplevel_close,
 };
 
+static struct xkb_state *keyboard_state;
+
 static void keymap(void *data, struct wl_keyboard *keyboard, uint32_t format, int32_t fd, uint32_t size) {
-    if (format == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 && size > 0)
+    if (format == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 && size > 0) {
+        char *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (data == MAP_FAILED)
+            exit(EXIT_FAILURE);
+        struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+        struct xkb_keymap *map = xkb_keymap_new_from_string(context, data, XKB_KEYMAP_FORMAT_TEXT_V1,
+                                                           XKB_KEYMAP_COMPILE_NO_FLAGS);
+        if (!map)
+            exit(EXIT_FAILURE);
+        xkb_state_unref(keyboard_state);
+        keyboard_state = xkb_state_new(map);
+        xkb_keymap_unref(map);
+        xkb_context_unref(context);
+        munmap(data, size);
         puts("keymap");
+    }
     close(fd);
 }
 
@@ -115,9 +132,17 @@ static void keyboard_leave(void *data, struct wl_keyboard *keyboard, uint32_t se
 static void keyboard_key(void *data, struct wl_keyboard *keyboard, uint32_t serial,
                          uint32_t time, uint32_t code, uint32_t state) {
     printf("key %u %u\n", code, state);
+    if (state == WL_KEYBOARD_KEY_STATE_PRESSED && keyboard_state) {
+        uint32_t character = xkb_state_key_get_utf32(keyboard_state, code + 8);
+        if (character >= 0xa0)
+            printf("text U+%04X\n", character);
+    }
 }
 static void modifiers(void *data, struct wl_keyboard *keyboard, uint32_t serial, uint32_t depressed,
-                      uint32_t latched, uint32_t locked, uint32_t group) {}
+                      uint32_t latched, uint32_t locked, uint32_t group) {
+    if (keyboard_state)
+        xkb_state_update_mask(keyboard_state, depressed, latched, locked, 0, 0, group);
+}
 static void repeat(void *data, struct wl_keyboard *keyboard, int32_t rate, int32_t delay) {}
 
 static const struct wl_keyboard_listener keyboard_listener = {
@@ -242,6 +267,7 @@ int main(void) {
     wl_surface_commit(client.surface);
 
     while (wl_display_dispatch(display) >= 0) {}
+    xkb_state_unref(keyboard_state);
     wl_display_disconnect(display);
     return EXIT_FAILURE;
 }

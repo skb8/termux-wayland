@@ -29,6 +29,7 @@ final class Bridge implements AutoCloseable {
     static final int TEXT_KEY = 11;
     private static final int ENABLE_CURSOR = 12;
     private static final int GET_OUTPUT_LIMITS = 13;
+    static final int TEXT_UNICODE = 14;
 
     private static final int FRAME_PACKET = 1;
     private static final int CURSOR_PACKET = 2;

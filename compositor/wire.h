@@ -31,7 +31,8 @@ enum tw_input {
     TW_RESET_INPUT,
     TW_TEXT_KEY,
     TW_ENABLE_CURSOR,
-    TW_GET_OUTPUT_LIMITS
+    TW_GET_OUTPUT_LIMITS,
+    TW_TEXT_UNICODE
 };
 
 struct tw_message {

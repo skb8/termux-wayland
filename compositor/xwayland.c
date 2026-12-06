@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -251,8 +254,15 @@ struct xwayland *xwayland_start(struct server *server, const char *socket, unsig
         goto failure;
     }
 
+    pid_t parent = getpid();
     xwayland->child = fork();
     if (xwayland->child == 0) {
+#ifdef __linux__
+        // Terminate Xwayland even if the compositor is killed before it can reap the child.
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+#endif
+        if (getppid() != parent)
+            _exit(EXIT_FAILURE);
         char fd[16];
         char listener_fd[16];
         char size[32];

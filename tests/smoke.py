@@ -107,8 +107,9 @@ def send(peer, *events):
 
 def test_embedded(server):
     with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
-        common = dict(os.environ, TERMUX_WAYLAND_EMBEDDED="1", XKB_DEFAULT_LAYOUT="us")
-        wanted = [r"WAYLAND_DISPLAY=wayland-0", r"Server proof: [0-9a-f]{32}",
+        common = dict(os.environ, TERMUX_WAYLAND_EMBEDDED="1", TERMUX_WAYLAND_SOCKET="wayland-4",
+                      XKB_DEFAULT_LAYOUT="us")
+        wanted = [r"WAYLAND_DISPLAY=wayland-4", r"Server proof: [0-9a-f]{32}",
                   r"Connection code: \d+:[0-9a-f]{32}"]
         with process([server], dict(common, XDG_RUNTIME_DIR=first), stdin=subprocess.PIPE) as left, \
              process([server], dict(common, XDG_RUNTIME_DIR=second), stdin=subprocess.PIPE) as right:
@@ -123,9 +124,9 @@ def test_embedded(server):
 
             left.stdin.close()
             assert left.wait(timeout=5) == 0
-            assert not (Path(first) / "wayland-0").exists()
+            assert not (Path(first) / "wayland-4").exists()
             assert right.poll() is None
-            assert (Path(second) / "wayland-0").is_socket()
+            assert (Path(second) / "wayland-4").is_socket()
             right.stdin.close()
             assert right.wait(timeout=5) == 0
     print("Embedded display authentication, isolation, and parent lifetime checks passed")
@@ -189,6 +190,11 @@ def test_wayland(server, client):
                                     "touch down 2", "touch down 8", "touch move 2", "touch up 2",
                                     "key 30 1", "key 30 0", "key 42 1", "key 48 1",
                                     "key 48 0", "key 42 0", "touch cancel"])
+                    codepoints = [ord(character) for character in "Яé漢🙂"]
+                    for codepoint in codepoints + [codepoints[0]]:
+                        send(peer, (14, codepoint, 0, 0))
+                        lines(wayland, [re.escape(f"text U+{codepoint:04X}")])
+
                     send(peer, (13, 0, 0, 0))
                     assert output_limits(stream) == (4096, 4096, 3840 * 2160)
                     send(peer, (1, 1080, 2304, 0))
@@ -273,6 +279,17 @@ def test_x11(server):
             with connect(int(port), token.encode()) as peer, peer.makefile("rb") as stream:
                 subprocess.run(["xsetroot", "-solid", "#1964cd"], env=env, check=True, timeout=5)
                 x11_frame(stream, 960, 540)
+
+                # Xwayland must expose the updated Unicode keysym to X11 clients too.
+                send(peer, (14, ord("Я"), 0, 0))
+                deadline = time.monotonic() + 5
+                while True:
+                    mapping = subprocess.check_output(["xmodmap", "-pk"], env=env, text=True, timeout=5)
+                    if "Cyrillic_YA" in mapping:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise AssertionError("Xwayland did not expose the Cyrillic keysym")
+                    time.sleep(0.05)
 
                 send(peer, (13, 0, 0, 0))
                 assert output_limits(stream) == (4096, 4096, 3840 * 2160)
